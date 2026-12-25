@@ -1,4 +1,4 @@
-import os, re, time, threading, unicodedata, datetime as dt, html as H
+import os, re, time, math, itertools, threading, unicodedata, datetime as dt, html as H
 from io import StringIO
 from concurrent.futures import ThreadPoolExecutor
 import requests, pandas as pd
@@ -70,12 +70,40 @@ def parse_info(info):
             parts[2] if len(parts) > 2 else info,
             m.group(1) if m else "")
 
+def first_float(cell, lo=None, hi=None):
+    for m in re.findall(r"(?<![\d.])\d+\.\d+", str(cell)):
+        v = float(m)
+        if (lo is None or v > lo) and (hi is None or v < hi):
+            return v
+    return None
+
 def get_race(jcd, rno, hd):
     r = requests.get(f"{BASE}/racelist?rno={rno}&jcd={jcd}&hd={hd}", headers=UA, timeout=15).text
-    df = pd.read_html(StringIO(r))[1].iloc[::4]
-    df = df.iloc[:, [0, 2, 3, 4, 5, 6, 7, -1]]
+    raw = pd.read_html(StringIO(r))[1]
+    df = raw.iloc[::4]
+    df = df.iloc[:, [0, 2, 3, 4, 5, 6, 7, -1]].copy()
     df.columns = ["枠", "選手", "FL平均ST", "全国", "当地", "モーター", "ボート", "他レース"]
-    return df.fillna("").reset_index(drop=True)
+    df = df.fillna("").reset_index(drop=True)
+    wins, sts = [], []
+    for i in range(len(df)):
+        blk = raw.iloc[4 * i:4 * i + 4]
+        try:
+            w = first_float(blk.iloc[0, 4])
+        except Exception:
+            w = None
+        st = None
+        try:
+            for k in range(len(blk)):
+                st = first_float(blk.iloc[k, 3], 0.0, 1.0)
+                if st is not None:
+                    break
+        except Exception:
+            st = None
+        wins.append(w)
+        sts.append(st)
+    df["勝率"] = pd.Series(wins, dtype="object")
+    df["平均ST"] = pd.Series(sts, dtype="object")
+    return df
 
 def get_before(jcd, rno, hd):
     r = requests.get(f"{BASE}/beforeinfo?rno={rno}&jcd={jcd}&hd={hd}", headers=UA, timeout=15).text
@@ -229,156 +257,4 @@ def kimarite_html(infos):
                        + f'<td style="text-align:center">{n}</td></tr>')
         else:
             out.append("<tr>" + waku_cell(i + 1) + name_cell(name, cls) + "<td></td>" * 5 + "</tr>")
-    out.append("</table>")
-    return "".join(out)
-
-def race_body(jcd, rno, hd):
-    fb = POOL.submit(get_before, jcd, rno, hd)
-    fo = POOL.submit(get_oriten, jcd, rno, hd)
-    base = get_race(jcd, rno, hd)
-    try:
-        bi = fb.result()
-    except Exception:
-        bi = pd.DataFrame([[""] * 4] * len(base), columns=["展示タイム", "チルト", "プロペラ", "部品交換"])
-    try:
-        labels, ori = fo.result()
-    except Exception:
-        labels, ori = [], {}
-    if len(labels) != 3:
-        labels = ["一周", "まわり足", "直線"]
-    all_labels = labels + ["展示"]
-    n = min(len(base), len(bi))
-    infos = [parse_info(base.iloc[i, 1]) for i in range(n)]
-    tm = [to_num(v) for v in bi["展示タイム"][:n]]
-    cols = [[ori.get(i + 1, [None] * 3)[k] for i in range(n)] for k in range(3)] + [tm]
-    cst = [rank_style(c) for c in cols[:3]]
-    tst = rank_style(tm)
-
-    combo, avg_lines, heads = [], [], []
-    for items in COMBOS:
-        label = "+".join(all_labels[k] for k in items)
-        sums = []
-        for i in range(n):
-            vs = [cols[k][i] for k in items]
-            sums.append(round(sum(vs), 2) if all(v is not None for v in vs) else None)
-        valid = [s for s in sums if s is not None]
-        avg = sum(valid) / len(valid) if valid else None
-        combo.append((sums, avg))
-        heads.append(f"SUM<br>{H.escape(label)}")
-        if avg is not None:
-            avg_lines.append(f"{label}: 平均 {avg:.2f}")
-
-    th = ("<th>枠</th><th>レーサー</th>" + "".join(f"<th>{H.escape(h)}</th>" for h in labels + ["展示"])
-          + "".join(f"<th>{c}</th>" for c in heads) + "<th>チルト</th><th>部品交換</th>")
-    rows = [f"<tr>{th}</tr>"]
-    for i in range(n):
-        _, name, cls = infos[i]
-        tds = [waku_cell(i + 1), name_cell(name, cls)]
-        for k in range(3):
-            v = cols[k][i]
-            tds.append(f'<td style="text-align:center;font-size:15px;{cst[k][i]}">{"" if v is None else f"{v:.2f}"}</td>')
-        tds.append(f'<td style="text-align:center;font-size:15px;{tst[i]}">{H.escape(str(bi.iloc[i]["展示タイム"]))}</td>')
-        for sums, avg in combo:
-            s = sums[i]
-            if s is None or avg is None:
-                tds.append("<td></td>")
-                continue
-            d = avg - s
-            st = ("background:#b7f0b1;font-weight:bold" if d >= HILITE else
-                  "background:#f9c9c9" if d <= -HILITE else "")
-            tds.append(f'<td style="text-align:center;font-size:13px;{st}">{s:.2f}<br><b style="font-size:15px">{d:+.2f}</b></td>')
-        tds.append(f'<td style="text-align:center">{H.escape(str(bi.iloc[i]["チルト"]))}</td>')
-        tds.append(f'<td style="text-align:center">{H.escape(str(bi.iloc[i]["部品交換"]))}</td>')
-        rows.append("<tr>" + "".join(tds) + "</tr>")
-    info_p = f'<p style="font-size:12px">{" / ".join(avg_lines)}</p>' if avg_lines else ""
-    return (info_p + "<div class='sc'><table>" + "".join(rows) + "</table></div>"
-            + kimarite_html(infos) + recent_html(infos))
-
-CSS = """<style>
-body{font-family:sans-serif;margin:8px;font-size:14px}
-a.btn{display:inline-block;margin:4px;padding:10px 14px;background:#e8f0fe;border-radius:8px;text-decoration:none;color:#123}
-table{border-collapse:collapse;width:100%;font-size:12px;margin-bottom:12px}
-th,td{border:1px solid #ccc;padding:3px;text-align:left}
-th{background:#f3f3f3}
-.sc{overflow-x:auto}
-h4{margin:10px 0 2px}
-</style>"""
-
-def page(title, body):
-    return (f'<!doctype html><html lang="ja"><head><meta charset="utf-8">'
-            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>{H.escape(title)}</title>{CSS}</head><body>{body}</body></html>')
-
-def venues_today(hd):
-    try:
-        r = requests.get(f"{BASE}/index?hd={hd}", headers=UA, timeout=15).text
-        found = []
-        for j in re.findall(r"jcd=(\d{2})", r):
-            if j in NAMES and j not in found:
-                found.append(j)
-        return found or list(NAMES)
-    except Exception:
-        return list(NAMES)
-
-_vcache = {}
-_warmed = set()
-
-def warm(jcd):
-    hd = now().strftime("%Y%m%d")
-    for rno in range(1, 13):
-        try:
-            base = get_race(jcd, rno, hd)
-            tobans = [parse_info(base.iloc[i, 1])[0] for i in range(len(base))]
-            list(POOL.map(lambda t: get_recent(t) if t else None, tobans))
-        except Exception:
-            pass
-        time.sleep(0.5)
-
-@app.route("/ping")
-def ping():
-    return "ok"
-
-@app.route("/")
-def index():
-    hd = now().strftime("%Y%m%d")
-    c = _vcache.get(hd)
-    if not c or time.time() - c[0] > 1800:
-        c = (time.time(), venues_today(hd))
-        _vcache[hd] = c
-    btns = "".join(f'<a class="btn" href="/v/{j}">{NAMES[j]}</a>' for j in c[1])
-    return page("開催場", f"<h2>{hd} 開催場</h2>{btns}")
-
-@app.route("/v/<jcd>")
-def venue(jcd):
-    if jcd not in NAMES:
-        abort(404)
-    wk = (jcd, now().strftime("%Y%m%d"))
-    if wk not in _warmed:
-        _warmed.add(wk)
-        threading.Thread(target=warm, args=(jcd,), daemon=True).start()
-    btns = "".join(f'<a class="btn" href="/r/{jcd}/{i}">{i}R</a>' for i in range(1, 13))
-    return page(NAMES[jcd], f'<p><a href="/">← 開催場</a></p><h2>{NAMES[jcd]}</h2>{btns}')
-
-_rcache = {}
-
-@app.route("/r/<jcd>/<int:rno>")
-def race(jcd, rno):
-    if jcd not in NAMES or not 1 <= rno <= 12:
-        abort(404)
-    hd = now().strftime("%Y%m%d")
-    key = (hd, jcd, rno)
-    c = _rcache.get(key)
-    if not c or time.time() - c[0] > 60:
-        try:
-            body = race_body(jcd, rno, hd)
-        except Exception as e:
-            body = f"<p>取得失敗: {H.escape(str(e))}</p>"
-        c = (time.time(), body)
-        _rcache[key] = c
-    nav = (f'<p><a href="/v/{jcd}">← {NAMES[jcd]}</a> '
-           + (f'<a class="btn" href="/r/{jcd}/{rno - 1}">前R</a>' if rno > 1 else "")
-           + f'<a class="btn" href="/r/{jcd}/{rno}">更新</a>'
-           + (f'<a class="btn" href="/r/{jcd}/{rno + 1}">次R</a>' if rno < 12 else "") + "</p>")
-    stamp = dt.datetime.fromtimestamp(c[0], JST).strftime("%H:%M:%S")
-    return page(f"{NAMES[jcd]} {rno}R",
-                f"{nav}<h3>{NAMES[jcd]} {rno}R <span style='font-size:12px'>取得 {stamp}</span></h3>{c[1]}")
+    o

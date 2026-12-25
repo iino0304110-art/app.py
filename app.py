@@ -517,10 +517,11 @@ def get_schedule(jcd, hd):
     old = c[1] if c else []
     try:
         t = requests.get(f"{BASE}/raceindex?jcd={jcd}&hd={hd}", headers=UA, timeout=(4, 8)).text
+        i0 = t.find("締切予定時刻")
+        t = t[i0:i0 + 60000] if i0 >= 0 else t[:60000]
         txt = re.sub(r"<[^>]+>", " ", t)
         txt = re.sub(r"\s+", " ", txt)
-        i = txt.find("締切予定時刻")
-        seg = txt[i:i + 12000] if i >= 0 else txt
+        seg = txt[:12000]
         times = [(int(a), int(b)) for a, b in re.findall(r"(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])", seg)][:12]
         if len(times) == 12 and times == sorted(times):
             res = times
@@ -584,9 +585,9 @@ def near():
             hits.append((tm, j, r, RESULT[k]))
         bv.setdefault(j, []).append((r, hit, k in PRED and k in RESULT))
     todo = 0
-    if not _rbusy:
+    if not _rbusy and not items:
         for tm, j, r in sorted(past, reverse=True):
-            if (hd, j, r) not in PRED and todo < 3:
+            if (hd, j, r) not in PRED and todo < 1:
                 refresh_async(j, r, hd)
                 todo += 1
     hrow = "".join(

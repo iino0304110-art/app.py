@@ -493,18 +493,21 @@ _hcache = {}
 
 def held_today(hd):
     c = _hcache.get(hd)
-    if c and time.time() - c[0] < 1800:
+    if c and time.time() - c[0] < 300:
         return c[1]
     held = set()
     try:
         r = requests.get(f"{BASE}/index?hd={hd}", headers=UA, timeout=8).text
-        for j in re.findall(r"racelist\?[^\"'<>\s]*?jcd=(\d{2})", r):
+        for j in re.findall(r"(?:racelist|raceresult|beforeinfo|odds\w*)\?[^\"'<>\s]*?jcd=(\d{2})", r):
             if j in NAMES:
                 held.add(j)
     except Exception:
         pass
     for (h_, j), (_, ts) in list(SCHED.items()):
         if h_ == hd and ts:
+            held.add(j)
+    for (h_, j, _r) in list(RESULT) + list(PRED):
+        if h_ == hd:
             held.add(j)
     if held:
         _hcache[hd] = (time.time(), held)
@@ -637,6 +640,25 @@ def near():
                 f'<a class="btn" style="background:{"#ffe3a3" if h else "#eee"}" href="/r/{j}/{r}">{"★" if h else ""}{r}R</a>'
                 for r, h, _ in v)
     return rows + prow + f'<p style="font-size:11px;color:#888">締切時刻を取得できた開催場: {ok}/{total}</p>'
+
+@app.route("/debug/held")
+def debug_held():
+    hd = now().strftime("%Y%m%d")
+    out = []
+    try:
+        r = requests.get(f"{BASE}/index?hd={hd}", headers=UA, timeout=15).text
+        out.append(f"len={len(r)}")
+        for pat in [r"racelist\?[^\"'<>\s]*?jcd=(\d{2})", r"raceindex\?[^\"'<>\s]*?jcd=(\d{2})", r"jcd=(\d{2})"]:
+            f = re.findall(pat, r)
+            out.append(f"{pat} -> {len(f)}件 {sorted(set(f))}")
+        i = r.find("racelist")
+        out.append("--- racelist周辺 ---\n" + H.escape(r[max(i - 200, 0):i + 400]) if i >= 0 else "racelistなし")
+        j = r.find("raceindex")
+        out.append("--- raceindex周辺 ---\n" + H.escape(r[max(j - 200, 0):j + 400]) if j >= 0 else "raceindexなし")
+    except Exception as e:
+        out.append(f"error: {e}")
+    out.append(f"held_today={sorted(held_today(hd))}")
+    return page("debug", "<pre style='white-space:pre-wrap;font-size:11px'>" + "\n".join(out) + "</pre>")
 
 @app.route("/debug/sched/<jcd>")
 def debug_sched(jcd):

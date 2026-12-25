@@ -260,6 +260,9 @@ def kimarite_html(infos):
     out.append("</table>")
     return "".join(out)
 
+PRED = {}
+RESULT = {}
+
 def get_result_html(jcd, rno, hd):
     try:
         r = requests.get(f"{BASE}/raceresult?rno={rno}&jcd={jcd}&hd={hd}", headers=UA, timeout=15).text
@@ -284,6 +287,14 @@ def get_result_html(jcd, rno, hd):
             got["pay"] = t
     if "order" not in got:
         return ""
+    if "pay" in got:
+        for _, row in got["pay"].iterrows():
+            tx = " ".join(str(v) for v in row.values)
+            if "3連単" in tx:
+                m = re.search(r"([1-6])\s*[-=－ー]\s*([1-6])\s*[-=－ー]\s*([1-6])", tx)
+                if m:
+                    RESULT[(hd, jcd, rno)] = tuple(int(x) for x in m.groups())
+                break
     out = ["<h4>結果</h4>"]
     for k in ("order", "kim", "pay"):
         if k in got:
@@ -443,6 +454,7 @@ def race_body(jcd, rno, hd):
     wins = [clean(x) for x in list(base["勝率"])[:n]]
     sts = [clean(x) for x in list(base["平均ST"])[:n]]
     idx, parts = make_index(infos, sum_d, wins, sts)
+    PRED[(hd, jcd, rno)] = [t for _, t in trifecta(idx)[1]]
     try:
         res_html = fr.result()
     except Exception:
@@ -499,19 +511,23 @@ SCHED = {}
 
 def get_schedule(jcd, hd):
     c = SCHED.get((hd, jcd))
-    if c and time.time() - c[0] < (1800 if c[1] else 60):
+    if c and time.time() - c[0] < (21600 if c[1] else 60):
         return c[1]
     res = []
+    old = c[1] if c else []
     try:
         t = requests.get(f"{BASE}/raceindex?jcd={jcd}&hd={hd}", headers=UA, timeout=(4, 8)).text
         txt = re.sub(r"<[^>]+>", " ", t)
+        txt = re.sub(r"\s+", " ", txt)
         i = txt.find("締切予定時刻")
-        seg = txt[i:i + 4000] if i >= 0 else txt
+        seg = txt[i:i + 12000] if i >= 0 else txt
         times = [(int(a), int(b)) for a, b in re.findall(r"(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])", seg)][:12]
         if len(times) == 12 and times == sorted(times):
             res = times
     except Exception:
         res = []
+    if not res and old:
+        res = old
     SCHED[(hd, jcd)] = (time.time(), res)
     return res
 
@@ -529,14 +545,14 @@ def upcoming(hd, n=5, budget=18):
     scheds = [(j, f.result() if f.done() else []) for j, f in futs]
     cur = now()
     cm = cur.hour * 60 + cur.minute
-    items = []
+    items, past = [], []
     for j, ts in scheds:
         for k, (h, m) in enumerate(ts):
             tm = h * 60 + m
-            if tm >= cm - 2:
-                items.append((tm, j, k + 1))
+            (items if tm >= cm - 2 else past).append((tm, j, k + 1))
     items.sort()
-    return items[:n], cm, sum(1 for _, ts in scheds if ts), len(scheds)
+    past.sort(reverse=True)
+    return items[:n], cm, sum(1 for _, ts in scheds if ts), len(scheds), past
 
 @app.route("/")
 def index():
@@ -551,7 +567,7 @@ def index():
 @app.route("/near")
 def near():
     hd = now().strftime("%Y%m%d")
-    items, cm, ok, total = upcoming(hd)
+    items, cm, ok, total, past = upcoming(hd)
     for _, j, r in items:
         c = _rcache.get((hd, j, r))
         if not c or time.time() - c[0] > 120:
@@ -560,7 +576,35 @@ def near():
         f'<a class="btn" style="display:block" href="/r/{j}/{r}"><b>{tm // 60:02d}:{tm % 60:02d}</b> '
         f'{NAMES[j]} {r}R <span style="color:#666">(あと{max(tm - cm, 0)}分)</span></a>'
         for tm, j, r in items) or "<p>近い時間のレースが見つかりません。</p>"
-    return rows + f'<p style="font-size:11px;color:#888">締切時刻を取得できた開催場: {ok}/{total}</p>'
+    hits, bv = [], {}
+    for tm, j, r in sorted(past):
+        k = (hd, j, r)
+        hit = k in PRED and k in RESULT and RESULT[k] in PRED[k]
+        if hit:
+            hits.append((tm, j, r, RESULT[k]))
+        bv.setdefault(j, []).append((r, hit, k in PRED and k in RESULT))
+    todo = 0
+    if not _rbusy:
+        for tm, j, r in sorted(past, reverse=True):
+            if (hd, j, r) not in PRED and todo < 3:
+                refresh_async(j, r, hd)
+                todo += 1
+    hrow = "".join(
+        f'<a class="btn" style="display:block;background:#ffe3a3" href="/r/{j}/{r}"><b>★ {NAMES[j]} {r}R</b> '
+        f'<span style="color:#444">結果 {res[0]}-{res[1]}-{res[2]}(候補6点に入っていた)</span></a>'
+        for tm, j, r, res in sorted(hits, reverse=True))
+    checked = sum(1 for _, v in bv.items() for _, _, c in v if c)
+    allp = sum(len(v) for v in bv.values())
+    prow = ""
+    if allp:
+        prow = (f"<h3>独自候補が的中したレース</h3>" + (hrow or "<p>今のところ、確認できた範囲では、ありません。</p>")
+                + f'<p style="font-size:11px;color:#888">判定できた終了レース: {checked}/{allp}(裏で少しずつ増やしています)</p>')
+        prow += "<h3>終わったレース(会場別)</h3>"
+        for j, v in bv.items():
+            prow += f'<h4 style="margin:8px 0 2px">{NAMES[j]}</h4>' + "".join(
+                f'<a class="btn" style="background:{"#ffe3a3" if h else "#eee"}" href="/r/{j}/{r}">{"★" if h else ""}{r}R</a>'
+                for r, h, _ in v)
+    return rows + prow + f'<p style="font-size:11px;color:#888">締切時刻を取得できた開催場: {ok}/{total}</p>'
 
 @app.route("/debug/sched/<jcd>")
 def debug_sched(jcd):

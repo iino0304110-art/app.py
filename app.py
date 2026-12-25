@@ -552,6 +552,10 @@ def index():
 def near():
     hd = now().strftime("%Y%m%d")
     items, cm, ok, total = upcoming(hd)
+    for _, j, r in items:
+        c = _rcache.get((hd, j, r))
+        if not c or time.time() - c[0] > 120:
+            refresh_async(j, r, hd)
     rows = "".join(
         f'<a class="btn" style="display:block" href="/r/{j}/{r}"><b>{tm // 60:02d}:{tm % 60:02d}</b> '
         f'{NAMES[j]} {r}R <span style="color:#666">(あと{max(tm - cm, 0)}分)</span></a>'
@@ -591,6 +595,31 @@ def venue(jcd):
     return page(NAMES[jcd], f'<p><a href="/">← 開催場</a></p><h2>{NAMES[jcd]}</h2>{btns}')
 
 _rcache = {}
+_rbusy = set()
+_rlock = threading.Lock()
+BG = ThreadPoolExecutor(max_workers=2)
+
+def build_body(jcd, rno, hd):
+    ok = True
+    try:
+        body = race_body(jcd, rno, hd)
+    except Exception as e:
+        body, ok = f"<p>取得失敗: {H.escape(str(e))}</p>", False
+    _rcache[(hd, jcd, rno)] = (time.time(), body, ok)
+
+def refresh_async(jcd, rno, hd):
+    key = (hd, jcd, rno)
+    with _rlock:
+        if key in _rbusy:
+            return
+        _rbusy.add(key)
+
+    def run():
+        try:
+            build_body(jcd, rno, hd)
+        finally:
+            _rbusy.discard(key)
+    BG.submit(run)
 
 @app.route("/r/<jcd>/<int:rno>")
 def race(jcd, rno):
@@ -599,16 +628,15 @@ def race(jcd, rno):
     hd = now().strftime("%Y%m%d")
     key = (hd, jcd, rno)
     c = _rcache.get(key)
-    if not c or time.time() - c[0] > 60:
-        try:
-            body = race_body(jcd, rno, hd)
-        except Exception as e:
-            body = f"<p>取得失敗: {H.escape(str(e))}</p>"
-        c = (time.time(), body)
-        _rcache[key] = c
+    age = time.time() - c[0] if c else None
+    if c is None or request.args.get("f") == "1" or (not c[2] and age > 20):
+        build_body(jcd, rno, hd)
+        c = _rcache[key]
+    elif age > 60:
+        refresh_async(jcd, rno, hd)
     nav = (f'<p><a href="/v/{jcd}">← {NAMES[jcd]}</a> '
            + (f'<a class="btn" href="/r/{jcd}/{rno - 1}">前R</a>' if rno > 1 else "")
-           + f'<a class="btn" href="/r/{jcd}/{rno}">更新</a>'
+           + f'<a class="btn" href="/r/{jcd}/{rno}?f=1">更新</a>'
            + (f'<a class="btn" href="/r/{jcd}/{rno + 1}">次R</a>' if rno < 12 else "") + "</p>")
     stamp = dt.datetime.fromtimestamp(c[0], JST).strftime("%H:%M:%S")
     return page(f"{NAMES[jcd]} {rno}R",

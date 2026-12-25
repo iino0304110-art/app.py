@@ -1,9 +1,11 @@
-import os, re, time, unicodedata, datetime as dt, html as H
+import os, re, time, threading, unicodedata, datetime as dt, html as H
 from io import StringIO
+from concurrent.futures import ThreadPoolExecutor
 import requests, pandas as pd
 from flask import Flask, request, abort
 
 app = Flask(__name__)
+POOL = ThreadPoolExecutor(max_workers=8)
 ACCESS_KEY = os.environ.get("ACCESS_KEY", "")
 JST = dt.timezone(dt.timedelta(hours=9))
 UA = {"User-Agent": "personal-use-script"}
@@ -24,6 +26,8 @@ DNF = set("転落妨エ失欠不沈FLS")
 
 @app.before_request
 def guard():
+    if request.path == "/ping":
+        return
     if ACCESS_KEY and (request.args.get("k") or request.cookies.get("k")) != ACCESS_KEY:
         abort(403)
 
@@ -129,7 +133,6 @@ def get_recent(toban):
                 break
     except Exception:
         res = None
-    time.sleep(0.5)
     RECENT[toban] = (time.time(), res)
     return res
 
@@ -177,7 +180,7 @@ def name_cell(name, cls):
     return f'<td><div style="color:#1a4fb4;font-weight:bold">{H.escape(name)}</div>{b}</td>'
 
 def recent_html(infos):
-    recs = [get_recent(t) if t else None for t, _, _ in infos]
+    recs = list(POOL.map(lambda x: get_recent(x[0]) if x[0] else None, infos))
     top3 = [(-((r["1"] + r["2"] + r["3"]) / r["n"]) if r else None) for r in recs]
     f = lambda k: [(-(r[k] / r["n"]) if r else None) for r in recs]
     s3, s1, s2, s33 = rank_style(top3), rank_style(f("1")), rank_style(f("2")), rank_style(f("3"))
@@ -230,14 +233,15 @@ def kimarite_html(infos):
     return "".join(out)
 
 def race_body(jcd, rno, hd):
+    fb = POOL.submit(get_before, jcd, rno, hd)
+    fo = POOL.submit(get_oriten, jcd, rno, hd)
     base = get_race(jcd, rno, hd)
-    time.sleep(0.5)
     try:
-        bi = get_before(jcd, rno, hd)
+        bi = fb.result()
     except Exception:
         bi = pd.DataFrame([[""] * 4] * len(base), columns=["展示タイム", "チルト", "プロペラ", "部品交換"])
     try:
-        labels, ori = get_oriten(jcd, rno, hd)
+        labels, ori = fo.result()
     except Exception:
         labels, ori = [], {}
     if len(labels) != 3:
@@ -317,6 +321,22 @@ def venues_today(hd):
         return list(NAMES)
 
 _vcache = {}
+_warmed = set()
+
+def warm(jcd):
+    hd = now().strftime("%Y%m%d")
+    for rno in range(1, 13):
+        try:
+            base = get_race(jcd, rno, hd)
+            tobans = [parse_info(base.iloc[i, 1])[0] for i in range(len(base))]
+            list(POOL.map(lambda t: get_recent(t) if t else None, tobans))
+        except Exception:
+            pass
+        time.sleep(0.5)
+
+@app.route("/ping")
+def ping():
+    return "ok"
 
 @app.route("/")
 def index():
@@ -332,6 +352,10 @@ def index():
 def venue(jcd):
     if jcd not in NAMES:
         abort(404)
+    wk = (jcd, now().strftime("%Y%m%d"))
+    if wk not in _warmed:
+        _warmed.add(wk)
+        threading.Thread(target=warm, args=(jcd,), daemon=True).start()
     btns = "".join(f'<a class="btn" href="/r/{jcd}/{i}">{i}R</a>' for i in range(1, 13))
     return page(NAMES[jcd], f'<p><a href="/">← 開催場</a></p><h2>{NAMES[jcd]}</h2>{btns}')
 

@@ -508,20 +508,21 @@ def ping():
     return "ok"
 
 SCHED = {}
+SEM = threading.Semaphore(6)
 
 def get_schedule(jcd, hd):
     c = SCHED.get((hd, jcd))
-    if c and time.time() - c[0] < (21600 if c[1] else 60):
+    if c and time.time() - c[0] < (21600 if c[1] else 15):
         return c[1]
     res = []
     old = c[1] if c else []
     try:
-        t = requests.get(f"{BASE}/raceindex?jcd={jcd}&hd={hd}", headers=UA, timeout=(4, 8)).text
-        i0 = t.find("締切予定時刻")
-        t = t[i0:i0 + 60000] if i0 >= 0 else t[:60000]
+        with SEM:
+            t = requests.get(f"{BASE}/raceindex?jcd={jcd}&hd={hd}", headers=UA, timeout=(5, 20)).text
         txt = re.sub(r"<[^>]+>", " ", t)
         txt = re.sub(r"\s+", " ", txt)
-        seg = txt[:12000]
+        i = txt.find("締切予定時刻")
+        seg = txt[i:i + 12000] if i >= 0 else txt[:12000]
         times = [(int(a), int(b)) for a, b in re.findall(r"(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])", seg)][:12]
         if len(times) == 12 and times == sorted(times):
             res = times
@@ -614,6 +615,7 @@ def debug_sched(jcd):
     txt = re.sub(r"<[^>]+>", " ", t)
     txt = re.sub(r"\s+", " ", txt)
     i = txt.find("締切予定時刻")
+    SCHED.pop((hd, jcd), None)
     return page("debug", f"<pre style='white-space:pre-wrap'>idx={i}\nparsed={get_schedule(jcd, hd)}\n\n{H.escape(txt[max(i, 0):max(i, 0) + 1500])}</pre>")
 
 @app.route("/debug/result/<jcd>/<int:rno>")

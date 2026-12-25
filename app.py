@@ -489,6 +489,27 @@ def venues_today(hd):
     except Exception:
         return list(NAMES)
 
+_hcache = {}
+
+def held_today(hd):
+    c = _hcache.get(hd)
+    if c and time.time() - c[0] < 1800:
+        return c[1]
+    held = set()
+    try:
+        r = requests.get(f"{BASE}/index?hd={hd}", headers=UA, timeout=8).text
+        for j in re.findall(r"racelist\?[^\"'<>\s]*?jcd=(\d{2})", r):
+            if j in NAMES:
+                held.add(j)
+    except Exception:
+        pass
+    for (h_, j), (_, ts) in list(SCHED.items()):
+        if h_ == hd and ts:
+            held.add(j)
+    if held:
+        _hcache[hd] = (time.time(), held)
+    return held
+
 _vcache = {}
 _warmed = set()
 
@@ -559,12 +580,16 @@ def upcoming(hd, n=5, budget=18):
 @app.route("/")
 def index():
     hd = now().strftime("%Y%m%d")
-    btns = "".join(f'<a class="btn" href="/v/{j}">{NAMES[j]}</a>' for j in get_venues(hd))
+    held = held_today(hd)
+    btns = "".join(
+        f'<a class="btn" style="{"background:#f8b4b4;color:#7a0000;font-weight:bold" if j in held else ""}" href="/v/{j}">{NAMES[j]}</a>'
+        for j in get_venues(hd))
+    legend = '<p style="font-size:12px;color:#7a0000">赤色=今日開催している場</p>' if held else ""
     near = ('<div id="near"><p style="color:#888">近いレースを読み込み中…</p></div>'
             '<script>fetch("/near").then(function(r){return r.text()}).then(function(t){'
             'document.getElementById("near").innerHTML=t}).catch(function(){'
             'document.getElementById("near").innerHTML="取得できませんでした"})</script>')
-    return page("開催場", f"<h2>近いレース</h2>{near}<h2>{hd} 開催場</h2>{btns}")
+    return page("開催場", f"<h2>近いレース</h2>{near}<h2>{hd} 開催場</h2>{legend}{btns}")
 
 @app.route("/near")
 def near():

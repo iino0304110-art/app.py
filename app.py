@@ -578,8 +578,12 @@ def near():
         f'<a class="btn" style="display:block" href="/r/{j}/{r}"><b>{tm // 60:02d}:{tm % 60:02d}</b> '
         f'{NAMES[j]} {r}R <span style="color:#666">(あと{max(tm - cm, 0)}分)</span></a>'
         for tm, j, r in items) or "<p>近い時間のレースが見つかりません。</p>"
+    fin = {(j, r): tm for tm, j, r in past}
+    for (h_, j, r) in list(RESULT):
+        if h_ == hd:
+            fin.setdefault((j, r), 0)
     hits, bv = [], {}
-    for tm, j, r in sorted(past):
+    for (j, r), tm in sorted(fin.items(), key=lambda x: (x[0][0], x[0][1])):
         k = (hd, j, r)
         hit = k in PRED and k in RESULT and RESULT[k] in PRED[k]
         if hit:
@@ -594,16 +598,17 @@ def near():
     hrow = "".join(
         f'<a class="btn" style="display:block;background:#ffe3a3" href="/r/{j}/{r}"><b>★ {NAMES[j]} {r}R</b> '
         f'<span style="color:#444">結果 {res[0]}-{res[1]}-{res[2]}(候補6点に入っていた)</span></a>'
-        for tm, j, r, res in sorted(hits, reverse=True))
+        for tm, j, r, res in sorted(hits, key=lambda x: (x[0], x[1], x[2]), reverse=True))
     checked = sum(1 for _, v in bv.items() for _, _, c in v if c)
     allp = sum(len(v) for v in bv.values())
     prow = ""
     if allp:
         prow = (f"<h3>独自候補が的中したレース</h3>" + (hrow or "<p>今のところ、確認できた範囲では、ありません。</p>")
-                + f'<p style="font-size:11px;color:#888">判定できた終了レース: {checked}/{allp}(裏で少しずつ増やしています)</p>')
+                + f'<p style="font-size:11px;color:#888">判定できた終了レース: {checked}/{allp}。'
+                  f'会場のページの「この会場を判定」で、増やせます。</p>')
         prow += "<h3>終わったレース(会場別)</h3>"
         for j, v in bv.items():
-            prow += f'<h4 style="margin:8px 0 2px">{NAMES[j]}</h4>' + "".join(
+            prow += f'<h4 style="margin:8px 0 2px"><a href="/v/{j}">{NAMES[j]}</a></h4>' + "".join(
                 f'<a class="btn" style="background:{"#ffe3a3" if h else "#eee"}" href="/r/{j}/{r}">{"★" if h else ""}{r}R</a>'
                 for r, h, _ in v)
     return rows + prow + f'<p style="font-size:11px;color:#888">締切時刻を取得できた開催場: {ok}/{total}</p>'
@@ -634,12 +639,29 @@ def debug_result(jcd, rno):
 def venue(jcd):
     if jcd not in NAMES:
         abort(404)
-    wk = (jcd, now().strftime("%Y%m%d"))
+    hd = now().strftime("%Y%m%d")
+    wk = (jcd, hd)
     if wk not in _warmed:
         _warmed.add(wk)
         threading.Thread(target=warm, args=(jcd,), daemon=True).start()
-    btns = "".join(f'<a class="btn" href="/r/{jcd}/{i}">{i}R</a>' for i in range(1, 13))
-    return page(NAMES[jcd], f'<p><a href="/">← 開催場</a></p><h2>{NAMES[jcd]}</h2>{btns}')
+    msg = ""
+    if request.args.get("scan") == "1":
+        for i in range(1, 13):
+            if (hd, jcd, i) not in RESULT:
+                refresh_async(jcd, i, hd)
+        msg = "<p style='color:#a60'>判定を始めました。1〜2分ごとに、このページを開き直してください。</p>"
+    btns, nh, nc = [], 0, 0
+    for i in range(1, 13):
+        k = (hd, jcd, i)
+        done = k in RESULT and k in PRED
+        hit = done and RESULT[k] in PRED[k]
+        nc += done
+        nh += hit
+        bg = "#ffe3a3" if hit else ("#eee" if done else "#e8f0fe")
+        btns.append(f'<a class="btn" style="background:{bg}" href="/r/{jcd}/{i}">{"★" if hit else ""}{i}R</a>')
+    stat = f'<p style="font-size:12px;color:#666">判定済み {nc}/12、的中 {nh}(★=候補6点に結果が入っていた、灰色=判定済みではずれ)</p>'
+    scan = f'<p><a class="btn" href="/v/{jcd}?scan=1">この会場を判定</a></p>'
+    return page(NAMES[jcd], f'<p><a href="/">← 開催場</a></p><h2>{NAMES[jcd]}</h2>{"".join(btns)}{stat}{scan}{msg}')
 
 _rcache = {}
 _rbusy = set()

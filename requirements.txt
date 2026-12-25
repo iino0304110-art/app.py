@@ -1,0 +1,7 @@
+flask
+gunicorn
+requests
+pandas
+lxml
+beautifulsoup4
+html5lib

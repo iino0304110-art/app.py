@@ -1,6 +1,6 @@
 import os, re, time, math, itertools, threading, unicodedata, datetime as dt, html as H
 from io import StringIO
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 import requests, pandas as pd
 from flask import Flask, request, abort
 
@@ -468,7 +468,7 @@ def page(title, body):
 
 def venues_today(hd):
     try:
-        r = requests.get(f"{BASE}/index?hd={hd}", headers=UA, timeout=15).text
+        r = requests.get(f"{BASE}/index?hd={hd}", headers=UA, timeout=8).text
         found = []
         for j in re.findall(r"jcd=(\d{2})", r):
             if j in NAMES and j not in found:
@@ -499,11 +499,11 @@ SCHED = {}
 
 def get_schedule(jcd, hd):
     c = SCHED.get((hd, jcd))
-    if c and time.time() - c[0] < 1800:
+    if c and time.time() - c[0] < (1800 if c[1] else 60):
         return c[1]
     res = []
     try:
-        t = requests.get(f"{BASE}/raceindex?jcd={jcd}&hd={hd}", headers=UA, timeout=15).text
+        t = requests.get(f"{BASE}/raceindex?jcd={jcd}&hd={hd}", headers=UA, timeout=(4, 8)).text
         txt = re.sub(r"<[^>]+>", " ", t)
         i = txt.find("締切予定時刻")
         seg = txt[i:i + 4000] if i >= 0 else txt
@@ -522,9 +522,11 @@ def get_venues(hd):
         _vcache[hd] = c
     return c[1]
 
-def upcoming(hd, n=5):
+def upcoming(hd, n=5, budget=18):
     vs = get_venues(hd)
-    scheds = list(POOL.map(lambda j: (j, get_schedule(j, hd)), vs))
+    futs = [(j, POOL.submit(get_schedule, j, hd)) for j in vs]
+    wait([f for _, f in futs], timeout=budget)
+    scheds = [(j, f.result() if f.done() else []) for j, f in futs]
     cur = now()
     cm = cur.hour * 60 + cur.minute
     items = []
@@ -539,14 +541,22 @@ def upcoming(hd, n=5):
 @app.route("/")
 def index():
     hd = now().strftime("%Y%m%d")
+    btns = "".join(f'<a class="btn" href="/v/{j}">{NAMES[j]}</a>' for j in get_venues(hd))
+    near = ('<div id="near"><p style="color:#888">近いレースを読み込み中…</p></div>'
+            '<script>fetch("/near").then(function(r){return r.text()}).then(function(t){'
+            'document.getElementById("near").innerHTML=t}).catch(function(){'
+            'document.getElementById("near").innerHTML="取得できませんでした"})</script>')
+    return page("開催場", f"<h2>近いレース</h2>{near}<h2>{hd} 開催場</h2>{btns}")
+
+@app.route("/near")
+def near():
+    hd = now().strftime("%Y%m%d")
     items, cm, ok, total = upcoming(hd)
-    near = "".join(
+    rows = "".join(
         f'<a class="btn" style="display:block" href="/r/{j}/{r}"><b>{tm // 60:02d}:{tm % 60:02d}</b> '
         f'{NAMES[j]} {r}R <span style="color:#666">(あと{max(tm - cm, 0)}分)</span></a>'
         for tm, j, r in items) or "<p>近い時間のレースが見つかりません。</p>"
-    note = f'<p style="font-size:11px;color:#888">締切時刻を取得できた開催場: {ok}/{total}</p>'
-    btns = "".join(f'<a class="btn" href="/v/{j}">{NAMES[j]}</a>' for j in get_venues(hd))
-    return page("開催場", f"<h2>近いレース</h2>{near}{note}<h2>{hd} 開催場</h2>{btns}")
+    return rows + f'<p style="font-size:11px;color:#888">締切時刻を取得できた開催場: {ok}/{total}</p>'
 
 @app.route("/debug/sched/<jcd>")
 def debug_sched(jcd):

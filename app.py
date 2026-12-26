@@ -1,4 +1,4 @@
-import os, re, time, math, itertools, threading, unicodedata, datetime as dt, html as H
+import os, re, time, math, json, itertools, threading, unicodedata, datetime as dt, html as H
 from io import StringIO
 from concurrent.futures import ThreadPoolExecutor, wait
 import requests, pandas as pd
@@ -11,6 +11,7 @@ JST = dt.timezone(dt.timedelta(hours=9))
 UA = {"User-Agent": "personal-use-script"}
 BASE = "https://www.boatrace.jp/owpc/pc/race"
 RACER = "https://www.boatrace.jp/owpc/pc/data/racersearch"
+DATA_URL = "https://raw.githubusercontent.com/iino0304110-art/app.py/data/{hd}.json"
 HILITE = 0.5
 COMBOS = [(0, 1, 3), (0, 2, 3), (2, 3)]
 KEY = "waku"
@@ -136,6 +137,31 @@ def get_oriten(jcd, rno, hd):
             data[int(f[0])] = [to_num(x) for x in f[2:5]]
     return labels, data
 
+DAY = {"hd": None, "t": 0.0, "data": None}
+COLLECTING = False
+
+def load_day(hd):
+    if DAY["hd"] == hd:
+        age = time.time() - DAY["t"]
+        if DAY["data"] is not None and age < 900:
+            return DAY["data"]
+        if DAY["data"] is None and age < 120:
+            return None
+    data = None
+    try:
+        r = requests.get(DATA_URL.format(hd=hd), headers=UA, timeout=10)
+        if r.status_code == 200:
+            data = r.json()
+    except Exception:
+        data = None
+    if data is None and DAY["hd"] == hd and DAY["data"] is not None:
+        data = DAY["data"]
+    DAY.update(hd=hd, t=time.time(), data=data)
+    return data
+
+def static_day(hd):
+    return None if COLLECTING else load_day(hd)
+
 RECENT = {}
 
 def parse_results(s):
@@ -143,6 +169,9 @@ def parse_results(s):
     return [c for c in s if c in "123456" or c in DNF]
 
 def get_recent(toban):
+    d = static_day(now().strftime("%Y%m%d"))
+    if d and toban in d.get("recent", {}):
+        return d["recent"][toban]
     hit = RECENT.get(toban)
     if hit and time.time() - hit[0] < 6 * 3600:
         return hit[1]
@@ -440,64 +469,24 @@ def axis_html(jcd, rno, hd, idx, cnts, clss):
             "(SUM3項目のうち2つ以上がプラスの艇)</p>" + chips +
             "<p style='font-size:11px;color:#666'>軸の艇を2艇以上含む出目から、そのレースの1着目安の平均より高い艇と、級が高い艇を重めに見て、6点に絞っています。検証はまだしていません。</p>")
 
-PF_STATE = {"on": False, "last": 0, "n": 0}
-
-def prefetch_once():
-    hd = now().strftime("%Y%m%d")
-    cur = now()
-    cm = cur.hour * 60 + cur.minute
-    n = 0
-    for jcd in sorted(held_today(hd)):
-        try:
-            ts = get_schedule(jcd, hd)
-        except Exception:
-            continue
-        for rno, (h, m) in enumerate(ts, 1):
-            d = h * 60 + m - cm
-            if d < -5 or d > 40:
-                continue
-            key = (hd, jcd, rno)
-            c = _rcache.get(key)
-            limit = 90 if d <= 15 else 300
-            if c and c[2] and time.time() - c[0] < limit:
-                continue
-            if key in _rbusy:
-                continue
-            build_body(jcd, rno, hd)
-            n += 1
-            time.sleep(1.0)
-    PF_STATE["n"] = n
-    PF_STATE["last"] = time.time()
-
-def prefetch_loop():
-    while True:
-        try:
-            if 8 <= now().hour < 22:
-                prefetch_once()
-        except Exception as e:
-            print("prefetch error", e)
-        time.sleep(60)
-
-@app.before_request
-def start_prefetch():
-    if not PF_STATE["on"]:
-        PF_STATE["on"] = True
-        threading.Thread(target=prefetch_loop, daemon=True).start()
-
-@app.route("/debug/prefetch")
-def debug_prefetch():
-    ago = int(time.time() - PF_STATE["last"]) if PF_STATE["last"] else -1
-    return page("debug", f"<pre>on={PF_STATE['on']} last={ago}秒前 built={PF_STATE['n']} cache={len(_rcache)}</pre>")
+def race_static(jcd, rno, hd):
+    d = static_day(hd)
+    r = d["races"].get(f"{jcd}_{rno}") if d else None
+    if r:
+        return [tuple(x) for x in r["infos"]], r["wins"], r["sts"]
+    base = get_race(jcd, rno, hd)
+    infos = [parse_info(base.iloc[i, 1]) for i in range(len(base))]
+    return infos, [clean(x) for x in list(base["勝率"])], [clean(x) for x in list(base["平均ST"])]
 
 def race_body(jcd, rno, hd):
     fb = POOL.submit(get_before, jcd, rno, hd)
     fo = POOL.submit(get_oriten, jcd, rno, hd)
     fr = POOL.submit(get_result_html, jcd, rno, hd)
-    base = get_race(jcd, rno, hd)
+    infos_all, wins_all, sts_all = race_static(jcd, rno, hd)
     try:
         bi = fb.result()
     except Exception:
-        bi = pd.DataFrame([[""] * 4] * len(base), columns=["展示タイム", "チルト", "プロペラ", "部品交換"])
+        bi = pd.DataFrame([[""] * 4] * len(infos_all), columns=["展示タイム", "チルト", "プロペラ", "部品交換"])
     try:
         labels, ori = fo.result()
     except Exception:
@@ -505,8 +494,8 @@ def race_body(jcd, rno, hd):
     if len(labels) != 3:
         labels = ["一周", "まわり足", "直線"]
     all_labels = labels + ["展示"]
-    n = min(len(base), len(bi))
-    infos = [parse_info(base.iloc[i, 1]) for i in range(n)]
+    n = min(len(infos_all), len(bi))
+    infos = infos_all[:n]
     tm = [to_num(v) for v in bi["展示タイム"][:n]]
     cols = [[ori.get(i + 1, [None] * 3)[k] for i in range(n)] for k in range(3)] + [tm]
     cst = [rank_style(c) for c in cols[:3]]
@@ -553,8 +542,8 @@ def race_body(jcd, rno, hd):
     for i in range(n):
         ds = [avg - sums[i] for sums, avg in combo if sums[i] is not None and avg is not None]
         sum_d.append(sum(ds) / len(ds) if ds else None)
-    wins = [clean(x) for x in list(base["勝率"])[:n]]
-    sts = [clean(x) for x in list(base["平均ST"])[:n]]
+    wins = [clean(x) for x in wins_all[:n]]
+    sts = [clean(x) for x in sts_all[:n]]
     idx, parts = make_index(infos, sum_d, wins, sts)
     PRED[(hd, jcd, rno)] = [t for _, t in trifecta(idx)[1]]
     try:
@@ -595,6 +584,9 @@ def venues_today(hd):
 _hcache = {}
 
 def held_today(hd):
+    d = static_day(hd)
+    if d and d.get("held"):
+        return set(d["held"])
     c = _hcache.get(hd)
     if c and time.time() - c[0] < 300:
         return c[1]
@@ -621,6 +613,8 @@ _warmed = set()
 
 def warm(jcd):
     hd = now().strftime("%Y%m%d")
+    if static_day(hd):
+        return
     for rno in range(1, 13):
         try:
             base = get_race(jcd, rno, hd)
@@ -638,6 +632,9 @@ SCHED = {}
 SEM = threading.Semaphore(6)
 
 def get_schedule(jcd, hd):
+    d = static_day(hd)
+    if d and d.get("sched", {}).get(jcd):
+        return [tuple(x) for x in d["sched"][jcd]]
     c = SCHED.get((hd, jcd))
     if c and time.time() - c[0] < (21600 if c[1] else 15):
         return c[1]
@@ -668,7 +665,8 @@ def get_venues(hd):
     return c[1]
 
 def upcoming(hd, n=5, budget=18):
-    vs = get_venues(hd)
+    d = static_day(hd)
+    vs = sorted(d["held"]) if d and d.get("held") else get_venues(hd)
     futs = [(j, POOL.submit(get_schedule, j, hd)) for j in vs]
     wait([f for _, f in futs], timeout=budget)
     scheds = [(j, f.result() if f.done() else []) for j, f in futs]
@@ -785,33 +783,48 @@ def debug_result(jcd, rno):
         out.append(f"error: {e}")
     return page("debug", f"<pre style='white-space:pre-wrap'>{H.escape(chr(10).join(out))}</pre>")
 
-@app.route("/v/<jcd>")
-def venue(jcd):
-    if jcd not in NAMES:
-        abort(404)
+@app.route("/debug/data")
+def debug_data():
     hd = now().strftime("%Y%m%d")
-    wk = (jcd, hd)
-    if wk not in _warmed:
-        _warmed.add(wk)
-        threading.Thread(target=warm, args=(jcd,), daemon=True).start()
-    msg = ""
-    if request.args.get("scan") == "1":
-        for i in range(1, 13):
-            if (hd, jcd, i) not in RESULT:
-                refresh_async(jcd, i, hd)
-        msg = "<p style='color:#a60'>判定を始めました。1〜2分ごとに、このページを開き直してください。</p>"
-    btns, nh, nc = [], 0, 0
-    for i in range(1, 13):
-        k = (hd, jcd, i)
-        done = k in RESULT and k in PRED
-        hit = done and RESULT[k] in PRED[k]
-        nc += done
-        nh += hit
-        bg = "#ffe3a3" if hit else ("#eee" if done else "#e8f0fe")
-        btns.append(f'<a class="btn" style="background:{bg}" href="/r/{jcd}/{i}">{"★" if hit else ""}{i}R</a>')
-    stat = f'<p style="font-size:12px;color:#666">判定済み {nc}/12、的中 {nh}(★=候補6点に結果が入っていた、灰色=判定済みではずれ)</p>'
-    scan = f'<p><a class="btn" href="/v/{jcd}?scan=1">この会場を判定</a></p>'
-    return page(NAMES[jcd], f'<p><a href="/">← 開催場</a></p><h2>{NAMES[jcd]}</h2>{"".join(btns)}{stat}{scan}{msg}')
+    DAY.update(hd=None, t=0.0, data=None)
+    d = static_day(hd)
+    if not d:
+        msg = f"{hd} の朝のデータが見つかりません(その場で取得して動いています)"
+    else:
+        age = int((time.time() - d.get("t", 0)) / 60)
+        msg = (f"hd={d.get('hd')} 開催場={d.get('held')} レース数={len(d.get('races', {}))} "
+               f"選手数={len(d.get('recent', {}))} 作成から{age}分")
+    return page("debug", f"<pre style='white-space:pre-wrap'>{H.escape(msg)}</pre>")
+
+def collect_day(outdir="."):
+    global COLLECTING
+    COLLECTING = True
+    hd = now().strftime("%Y%m%d")
+    held = sorted(held_today(hd))
+    data = {"hd": hd, "t": time.time(), "held": held, "sched": {}, "races": {}, "recent": {}}
+    for jcd in held:
+        try:
+            data["sched"][jcd] = [list(x) for x in get_schedule(jcd, hd)]
+        except Exception as e:
+            print("sched fail", jcd, e)
+        for rno in range(1, 13):
+            try:
+                infos, wins, sts = race_static(jcd, rno, hd)
+                data["races"][f"{jcd}_{rno}"] = {"infos": [list(x) for x in infos], "wins": wins, "sts": sts}
+            except Exception as e:
+                print("race fail", jcd, rno, e)
+            time.sleep(0.5)
+    tobans = sorted({i[0] for r in data["races"].values() for i in r["infos"] if i[0]})
+    for t in tobans:
+        try:
+            data["recent"][t] = get_recent(t)
+        except Exception:
+            data["recent"][t] = None
+        time.sleep(0.3)
+    os.makedirs(outdir, exist_ok=True)
+    with open(os.path.join(outdir, f"{hd}.json"), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    print("saved", hd, len(data["races"]), len(data["recent"]))
 
 _rcache = {}
 _rbusy = set()
@@ -840,6 +853,75 @@ def refresh_async(jcd, rno, hd):
             _rbusy.discard(key)
     BG.submit(run)
 
+PF_STATE = {"on": False, "last": 0, "n": 0}
+
+def prefetch_once():
+    hd = now().strftime("%Y%m%d")
+    items, cm, _ok, _total, _past = upcoming(hd, 5, 8)
+    n = 0
+    for tm, jcd, rno in items:
+        if tm - cm > 10:
+            continue
+        key = (hd, jcd, rno)
+        c = _rcache.get(key)
+        if c and c[2] and time.time() - c[0] < 60:
+            continue
+        if key in _rbusy:
+            continue
+        build_body(jcd, rno, hd)
+        n += 1
+        time.sleep(0.5)
+    PF_STATE["n"] = n
+    PF_STATE["last"] = time.time()
+
+def prefetch_loop():
+    while True:
+        try:
+            if 8 <= now().hour < 22:
+                prefetch_once()
+        except Exception as e:
+            print("prefetch error", e)
+        time.sleep(30)
+
+@app.before_request
+def start_prefetch():
+    if not PF_STATE["on"]:
+        PF_STATE["on"] = True
+        threading.Thread(target=prefetch_loop, daemon=True).start()
+
+@app.route("/debug/prefetch")
+def debug_prefetch():
+    ago = int(time.time() - PF_STATE["last"]) if PF_STATE["last"] else -1
+    return page("debug", f"<pre>on={PF_STATE['on']} last={ago}秒前 built={PF_STATE['n']} cache={len(_rcache)}</pre>")
+
+@app.route("/v/<jcd>")
+def venue(jcd):
+    if jcd not in NAMES:
+        abort(404)
+    hd = now().strftime("%Y%m%d")
+    wk = (jcd, hd)
+    if wk not in _warmed:
+        _warmed.add(wk)
+        threading.Thread(target=warm, args=(jcd,), daemon=True).start()
+    msg = ""
+    if request.args.get("scan") == "1":
+        for i in range(1, 13):
+            if (hd, jcd, i) not in RESULT:
+                refresh_async(jcd, i, hd)
+        msg = "<p style='color:#a60'>判定を始めました。1〜2分ごとに、このページを開き直してください。</p>"
+    btns, nh, nc = [], 0, 0
+    for i in range(1, 13):
+        k = (hd, jcd, i)
+        done = k in RESULT and k in PRED
+        hit = done and RESULT[k] in PRED[k]
+        nc += done
+        nh += hit
+        bg = "#ffe3a3" if hit else ("#eee" if done else "#e8f0fe")
+        btns.append(f'<a class="btn" style="background:{bg}" href="/r/{jcd}/{i}">{"★" if hit else ""}{i}R</a>')
+    stat = f'<p style="font-size:12px;color:#666">判定済み {nc}/12、的中 {nh}(★=候補6点に結果が入っていた、灰色=判定済みではずれ)</p>'
+    scan = f'<p><a class="btn" href="/v/{jcd}?scan=1">この会場を判定</a></p>'
+    return page(NAMES[jcd], f'<p><a href="/">← 開催場</a></p><h2>{NAMES[jcd]}</h2>{"".join(btns)}{stat}{scan}{msg}')
+
 @app.route("/r/<jcd>/<int:rno>")
 def race(jcd, rno):
     if jcd not in NAMES or not 1 <= rno <= 12:
@@ -860,4 +942,3 @@ def race(jcd, rno):
     stamp = dt.datetime.fromtimestamp(c[0], JST).strftime("%H:%M:%S")
     return page(f"{NAMES[jcd]} {rno}R",
                 f"{nav}<h3>{NAMES[jcd]} {rno}R <span style='font-size:12px'>取得 {stamp}</span></h3>{c[1]}")
-

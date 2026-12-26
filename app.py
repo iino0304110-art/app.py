@@ -386,6 +386,60 @@ def index_html(infos, idx, parts):
             "<h4>当たりそうな出目(3連単 上位6)</h4>" + chips +
             "<p style='font-size:11px;color:#666'>指数から作った目安で、当たりやすさの保証ではありません。"
             "過去の結果での検証は、まだしていません。</p>")
+
+AX_BONUS, AX_GAMMA = 1.5, 1.0
+CLS_W = {"A1": 1.25, "A2": 1.1, "B1": 1.0, "B2": 0.9}
+CLS_SC = {"A1": 3, "A2": 2, "B1": 1, "B2": 0}
+CLS_PAIR = 0.05
+PRED2 = {}
+
+def cnts_of(combo, n):
+    return [sum(1 for sums, avg in combo
+                if sums[i] is not None and avg is not None and avg - sums[i] > 0)
+            for i in range(n)]
+
+def axis_bets(idx, cnts, clss, top=6):
+    p, _ = trifecta(idx)
+    n = len(p)
+    axis = [i for i in range(n) if cnts[i] >= 2]
+    if len(axis) < 2 or n < 3:
+        return axis, []
+    avg = 1.0 / n
+    w = []
+    for i in range(n):
+        f = (p[i] / avg) ** AX_GAMMA if p[i] > avg else 1.0
+        w.append(p[i] * f * (AX_BONUS if i in axis else 1.0) * CLS_W.get(clss[i], 1.0))
+    tot = sum(w)
+    q = [x / tot for x in w]
+    sc = [CLS_SC.get(c, 1) for c in clss]
+    res = []
+    for a, b, c in itertools.permutations(range(n), 3):
+        if sum(1 for x in (a, b, c) if x in axis) < 2:
+            continue
+        pr = q[a] * (q[b] / (1 - q[a])) * (q[c] / (1 - q[a] - q[b]))
+        for x, y in ((a, b), (a, c), (b, c)):
+            pr *= max(0.5, 1.0 + CLS_PAIR * (sc[x] - sc[y]))
+        res.append((pr, (a + 1, b + 1, c + 1)))
+    res.sort(reverse=True)
+    return axis, res[:top]
+
+def axis_html(jcd, rno, hd, idx, cnts, clss):
+    axis, tops = axis_bets(idx, cnts, clss)
+    if not tops:
+        return "<h4>SUM軸の買い目</h4><p style='font-size:12px;color:#666'>SUMがプラスの艇が2艇以上ない(またはSUMが未取得)ため、出していません。</p>"
+    PRED2[(hd, jcd, rno)] = [t for _, t in tops]
+    mark = ""
+    r = RESULT.get((hd, jcd, rno))
+    if r:
+        mark = ' <b style="color:#c00">的中★</b>' if r in PRED2[(hd, jcd, rno)] else ' <span style="color:#888">(はずれ)</span>'
+    chips = "".join(
+        f'<span style="display:inline-block;margin:3px;padding:6px 10px;background:#dff5df;border-radius:8px;font-size:15px">'
+        f'<b>{a}-{b}-{c}</b></span>' for _, (a, b, c) in tops)
+    ax = "・".join(str(i + 1) for i in axis)
+    return (f"<h4>SUM軸の買い目{mark}</h4><p style='font-size:13px'>軸: <b>{ax}号艇</b>"
+            "(SUM3項目のうち2つ以上がプラスの艇)</p>" + chips +
+            "<p style='font-size:11px;color:#666'>軸の艇を2艇以上含む出目から、そのレースの1着目安の平均より高い艇と、級が高い艇を重めに見て、6点に絞っています。検証はまだしていません。</p>")
+
 PF_STATE = {"on": False, "last": 0, "n": 0}
 
 def prefetch_once():
@@ -400,18 +454,18 @@ def prefetch_once():
             continue
         for rno, (h, m) in enumerate(ts, 1):
             d = h * 60 + m - cm
-            if d < -10 or d > 50:
+            if d < -5 or d > 40:
                 continue
             key = (hd, jcd, rno)
-            c = rcache.get(key)
-            limit = 90 if d <= 15 else 240
+            c = _rcache.get(key)
+            limit = 90 if d <= 15 else 300
             if c and c[2] and time.time() - c[0] < limit:
                 continue
-            if key in rbusy:
+            if key in _rbusy:
                 continue
             build_body(jcd, rno, hd)
             n += 1
-            time.sleep(0.5)
+            time.sleep(1.0)
     PF_STATE["n"] = n
     PF_STATE["last"] = time.time()
 
@@ -433,7 +487,7 @@ def start_prefetch():
 @app.route("/debug/prefetch")
 def debug_prefetch():
     ago = int(time.time() - PF_STATE["last"]) if PF_STATE["last"] else -1
-    return page("debug", f"<pre>on={PF_STATE['on']} last={ago}秒前 built={PF_STATE['n']} cache={len(rcache)}</pre>")
+    return page("debug", f"<pre>on={PF_STATE['on']} last={ago}秒前 built={PF_STATE['n']} cache={len(_rcache)}</pre>")
 
 def race_body(jcd, rno, hd):
     fb = POOL.submit(get_before, jcd, rno, hd)
@@ -508,6 +562,7 @@ def race_body(jcd, rno, hd):
     except Exception:
         res_html = ""
     return (res_html + index_html(infos, idx, parts)
+            + axis_html(jcd, rno, hd, idx, cnts_of(combo, n), [c for _, _, c in infos])
             + "<h4>SUM・展示</h4>" + info_p + "<div class='sc'><table>" + "".join(rows) + "</table></div>"
             + kimarite_html(infos) + recent_html(infos))
 
@@ -805,3 +860,4 @@ def race(jcd, rno):
     stamp = dt.datetime.fromtimestamp(c[0], JST).strftime("%H:%M:%S")
     return page(f"{NAMES[jcd]} {rno}R",
                 f"{nav}<h3>{NAMES[jcd]} {rno}R <span style='font-size:12px'>取得 {stamp}</span></h3>{c[1]}")
+

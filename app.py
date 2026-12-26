@@ -786,63 +786,88 @@ def debug_result(jcd, rno):
 @app.route("/debug/data")
 def debug_data():
     hd = now().strftime("%Y%m%d")
-    DAY.update(hd=None, t=0.0, data=None)
-    d = static_day(hd)
-    if not d:
-        msg = f"{hd} の朝のデータが見つかりません(その場で取得して動いています)"
+    d = DAY["data"] if DAY["hd"] == hd else None
+    if COLLECTING:
+        msg = "作成中です(その場で取得して動いています)"
+    elif not d or not d.get("held"):
+        msg = f"{hd} のデータはまだありません(その場で取得して動いています)"
     else:
         age = int((time.time() - d.get("t", 0)) / 60)
         msg = (f"hd={d.get('hd')} 開催場={d.get('held')} レース数={len(d.get('races', {}))} "
                f"選手数={len(d.get('recent', {}))} 作成から{age}分")
     return page("debug", f"<pre style='white-space:pre-wrap'>{H.escape(msg)}</pre>")
 
-def collect_day(outdir="."):
+def collect_day(outdir=None):
     global COLLECTING
     COLLECTING = True
-    hd = now().strftime("%Y%m%d")
     try:
-        r0 = requests.get(f"{BASE}/index?hd={hd}", headers=UA, timeout=15)
-        print("index status", r0.status_code, "len", len(r0.text))
-    except Exception as e:
-        print("index fail", e)
-    held = sorted(held_today(hd))
-    print("held by index", held)
-    if not held:
-        for jcd in NAMES:
+        hd = now().strftime("%Y%m%d")
+        held = sorted(held_today(hd))
+        print("held by index", held)
+        if not held:
+            for jcd in NAMES:
+                try:
+                    ts = get_schedule(jcd, hd)
+                except Exception:
+                    ts = []
+                if ts:
+                    held.append(jcd)
+                time.sleep(0.3)
+            print("held by schedule", held)
+        if not held:
+            raise RuntimeError("開催場が見つかりませんでした")
+        data = {"hd": hd, "t": time.time(), "held": held, "sched": {}, "races": {}, "recent": {}}
+        for jcd in held:
             try:
-                ts = get_schedule(jcd, hd)
-            except Exception:
-                ts = []
-            if ts:
-                held.append(jcd)
-            time.sleep(0.3)
-        print("held by schedule", held)
-    if not held:
-        raise SystemExit("開催場が見つかりませんでした")
-    data = {"hd": hd, "t": time.time(), "held": held, "sched": {}, "races": {}, "recent": {}}
-    for jcd in held:
-        try:
-            data["sched"][jcd] = [list(x) for x in get_schedule(jcd, hd)]
-        except Exception as e:
-            print("sched fail", jcd, e)
-        for rno in range(1, 13):
-            try:
-                infos, wins, sts = race_static(jcd, rno, hd)
-                data["races"][f"{jcd}_{rno}"] = {"infos": [list(x) for x in infos], "wins": wins, "sts": sts}
+                data["sched"][jcd] = [list(x) for x in get_schedule(jcd, hd)]
             except Exception as e:
-                print("race fail", jcd, rno, e)
-            time.sleep(0.5)
-    tobans = sorted({i[0] for r in data["races"].values() for i in r["infos"] if i[0]})
-    for t in tobans:
+                print("sched fail", jcd, e)
+            for rno in range(1, 13):
+                try:
+                    infos, wins, sts = race_static(jcd, rno, hd)
+                    data["races"][f"{jcd}_{rno}"] = {"infos": [list(x) for x in infos], "wins": wins, "sts": sts}
+                except Exception as e:
+                    print("race fail", jcd, rno, e)
+                time.sleep(0.3)
+        tobans = sorted({i[0] for r in data["races"].values() for i in r["infos"] if i[0]})
+        for t in tobans:
+            try:
+                data["recent"][t] = get_recent(t)
+            except Exception:
+                data["recent"][t] = None
+            time.sleep(0.2)
+        if outdir:
+            os.makedirs(outdir, exist_ok=True)
+            with open(os.path.join(outdir, f"{hd}.json"), "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+        DAY.update(hd=hd, t=time.time(), data=data)
+        print("saved", hd, len(data["races"]), len(data["recent"]))
+    finally:
+        COLLECTING = False
+
+COL = {"done": None, "last": 0}
+
+def collect_loop():
+    while True:
         try:
-            data["recent"][t] = get_recent(t)
-        except Exception:
-            data["recent"][t] = None
-        time.sleep(0.3)
-    os.makedirs(outdir, exist_ok=True)
-    with open(os.path.join(outdir, f"{hd}.json"), "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    print("saved", hd, len(data["races"]), len(data["recent"]))
+            n = now()
+            hd = n.strftime("%Y%m%d")
+            d = DAY["data"] if DAY["hd"] == hd else None
+            if (6 <= n.hour < 22 and not (d and d.get("held"))
+                    and COL["done"] != hd and time.time() - COL["last"] > 1800):
+                COL["last"] = time.time()
+                collect_day()
+                COL["done"] = hd
+        except BaseException as e:
+            print("collect error", e)
+        time.sleep(60)
+
+@app.route("/collect")
+def collect_now():
+    if COLLECTING:
+        return "作成中です"
+    threading.Thread(target=lambda: collect_day(), daemon=True).start()
+    return "作成を始めました。10〜20分後に /debug/data を開いてください"
 
 _rcache = {}
 _rbusy = set()
@@ -906,6 +931,7 @@ def start_prefetch():
     if not PF_STATE["on"]:
         PF_STATE["on"] = True
         threading.Thread(target=prefetch_loop, daemon=True).start()
+        threading.Thread(target=collect_loop, daemon=True).start()
 
 @app.route("/debug/prefetch")
 def debug_prefetch():

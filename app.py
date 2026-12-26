@@ -386,6 +386,54 @@ def index_html(infos, idx, parts):
             "<h4>当たりそうな出目(3連単 上位6)</h4>" + chips +
             "<p style='font-size:11px;color:#666'>指数から作った目安で、当たりやすさの保証ではありません。"
             "過去の結果での検証は、まだしていません。</p>")
+PF_STATE = {"on": False, "last": 0, "n": 0}
+
+def prefetch_once():
+    hd = now().strftime("%Y%m%d")
+    cur = now()
+    cm = cur.hour * 60 + cur.minute
+    n = 0
+    for jcd in sorted(held_today(hd)):
+        try:
+            ts = get_schedule(jcd, hd)
+        except Exception:
+            continue
+        for rno, (h, m) in enumerate(ts, 1):
+            d = h * 60 + m - cm
+            if d < -10 or d > 50:
+                continue
+            key = (hd, jcd, rno)
+            c = rcache.get(key)
+            limit = 90 if d <= 15 else 240
+            if c and c[2] and time.time() - c[0] < limit:
+                continue
+            if key in rbusy:
+                continue
+            build_body(jcd, rno, hd)
+            n += 1
+            time.sleep(0.5)
+    PF_STATE["n"] = n
+    PF_STATE["last"] = time.time()
+
+def prefetch_loop():
+    while True:
+        try:
+            if 8 <= now().hour < 22:
+                prefetch_once()
+        except Exception as e:
+            print("prefetch error", e)
+        time.sleep(60)
+
+@app.before_request
+def start_prefetch():
+    if not PF_STATE["on"]:
+        PF_STATE["on"] = True
+        threading.Thread(target=prefetch_loop, daemon=True).start()
+
+@app.route("/debug/prefetch")
+def debug_prefetch():
+    ago = int(time.time() - PF_STATE["last"]) if PF_STATE["last"] else -1
+    return page("debug", f"<pre>on={PF_STATE['on']} last={ago}秒前 built={PF_STATE['n']} cache={len(rcache)}</pre>")
 
 def race_body(jcd, rno, hd):
     fb = POOL.submit(get_before, jcd, rno, hd)

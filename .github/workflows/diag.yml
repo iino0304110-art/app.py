@@ -4,16 +4,22 @@ jobs:
   d:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: check
         run: |
+          pip install -q flask requests pandas lxml html5lib beautifulsoup4
+          if [ -f requirements.txt ]; then pip install -q -r requirements.txt || true; fi
           python - <<'EOF'
-          import re, requests
-          BR = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", "Accept-Language": "ja"}
-          PU = {"User-Agent": "personal-use-script"}
-          u = "https://www.boatrace.jp/owpc/pc/race/index?hd=20261226"
-          for name, h in [("script", PU), ("browser", BR)]:
-              r = requests.get(u, headers=h, timeout=20)
-              t = r.text
-              print(name, r.status_code, len(t), sorted(set(re.findall(r"jcd=(\d{2})", t))))
-              print(t[:300].replace("\n", " "))
+          import os
+          os.environ.pop("ACCESS_KEY", None)
+          import re, requests, app
+          print("FILE", app.__file__)
+          print("BASE", app.BASE)
+          print("UA", app.UA)
+          print("NAMES", list(app.NAMES)[:30])
+          r = requests.get(f"{app.BASE}/index?hd=20261226", headers=app.UA, timeout=20)
+          print(r.status_code, len(r.text), sorted(set(re.findall(r"jcd=(\d{2})", r.text))))
           EOF

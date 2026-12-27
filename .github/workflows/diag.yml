@@ -1,0 +1,19 @@
+name: diag
+on: workflow_dispatch
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    steps:
+      - name: check
+        run: |
+          python - <<'EOF'
+          import re, requests
+          BR = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", "Accept-Language": "ja"}
+          PU = {"User-Agent": "personal-use-script"}
+          u = "https://www.boatrace.jp/owpc/pc/race/index?hd=20261226"
+          for name, h in [("script", PU), ("browser", BR)]:
+              r = requests.get(u, headers=h, timeout=20)
+              t = r.text
+              print(name, r.status_code, len(t), sorted(set(re.findall(r"jcd=(\d{2})", t))))
+              print(t[:300].replace("\n", " "))
+          EOF

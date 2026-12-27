@@ -1,0 +1,23 @@
+name: check-old-data
+on: workflow_dispatch
+jobs:
+  c:
+    runs-on: ubuntu-latest
+    steps:
+      - name: check
+        run: |
+          pip install -q requests pandas lxml html5lib beautifulsoup4
+          python - <<'EOF'
+          import warnings
+          warnings.filterwarnings("ignore")
+          import requests, pandas as pd
+          from io import StringIO
+          UA = {"User-Agent": "personal-use-script"}
+          for hd in ["20261101", "20260901", "20260601", "20260301", "20251201", "20250601"]:
+              r = requests.get(f"https://race.boatcast.jp/txt/12/bc_oriten_{hd}_12_01.txt", headers=UA, timeout=15)
+              print(hd, r.status_code, len(r.content), r.content.decode("utf-8", "replace")[:30].replace("\n", " "))
+          h = requests.get("https://www.boatrace.jp/owpc/pc/race/raceresult?rno=1&jcd=12&hd=20261226", headers=UA, timeout=15).text
+          for i, t in enumerate(pd.read_html(StringIO(h))):
+              print(i, t.shape)
+              print(t.head(8).to_string())
+          EOF

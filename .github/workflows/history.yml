@@ -1,0 +1,41 @@
+name: history
+on:
+  schedule:
+    - cron: "30 15 * * *"
+  workflow_dispatch:
+    inputs:
+      end:
+        description: "最後の日 YYYYMMDD(空なら昨日)"
+        required: false
+      days:
+        description: "何日分(さかのぼる)"
+        required: false
+        default: "1"
+concurrency: history
+permissions:
+  contents: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install
+        run: |
+          pip install -q flask requests pandas lxml html5lib beautifulsoup4
+          if [ -f requirements.txt ]; then pip install -q -r requirements.txt || true; fi
+      - name: collect
+        env:
+          END: ${{ github.event.inputs.end }}
+          DAYS: ${{ github.event.inputs.days }}
+        run: python collect.py --end "$END" --days "${DAYS:-1}"
+      - name: save
+        if: always()
+        run: |
+          git config user.name "bot"
+          git config user.email "bot@example.com"
+          git add history
+          git diff --cached --quiet || (git commit -m "history" && git pull --rebase && git push)

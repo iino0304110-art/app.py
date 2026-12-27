@@ -9,6 +9,7 @@ os.environ.pop("ACCESS_KEY", None)
 import app
 
 UA = app.UA
+BR = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", "Accept-Language": "ja"}
 OUT = "history"
 N = lambda s: unicodedata.normalize("NFKC", str(s))
 
@@ -32,8 +33,15 @@ def get_ori(jcd, rno, hd):
     return ori
 
 def held_of(hd):
-    r = requests.get(f"{app.BASE}/index?hd={hd}", headers=UA, timeout=20).text
-    return sorted({j for j in re.findall(r"jcd=(\d{2})", r) if j in app.NAMES})
+    u = f"{app.BASE}/index?hd={hd}"
+    for i in range(6):
+        for h in (UA, BR):
+            r = requests.get(u, headers=h, timeout=20)
+            if r.status_code == 200:
+                return sorted({j for j in re.findall(r"jcd=(\d{2})", r.text) if j in app.NAMES})
+            print("index http", r.status_code, hd, flush=True)
+        time.sleep(10 * (i + 1))
+    return []
 
 def get_result(jcd, rno, hd):
     r = requests.get(f"{app.BASE}/raceresult?rno={rno}&jcd={jcd}&hd={hd}", headers=UA, timeout=20).text

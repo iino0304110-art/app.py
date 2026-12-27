@@ -1,0 +1,13 @@
+name: test-boatcast
+on: workflow_dispatch
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - name: check
+        run: |
+          for j in 12 04 18; do
+            curl -s -o /tmp/o.txt -w "$j %{http_code} %{size_download}\n" -A "personal-use-script" "https://race.boatcast.jp/txt/$j/bc_oriten_20261226_${j}_01.txt"
+            head -c 200 /tmp/o.txt; echo
+          done
+          curl -s -o /dev/null -w "official %{http_code}\n" -A "personal-use-script" "https://www.boatrace.jp/owpc/pc/race/index?hd=20261226"

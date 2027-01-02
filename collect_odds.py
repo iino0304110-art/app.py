@@ -9,9 +9,11 @@
     python collect_odds.py --hd 20260102 --jcd 21 --rno 1
 
 保存形式は日ごとのJSONL。1行 = {ts, hd, jcd, rno, deadline, odds:{"1-2-3":5.5,...},
-odds_all:{odds3f/odds2tf/oddsk/oddstf の表}, before:{直前情報の表/気象/フラグ}}
-スナップショットは全券種+直前情報を保存する(締切前にしか取れないため)。
-finalはデフォルト3連単のみ、--all-typesで全券種も保存できる。
+odds_all:{odds3f/odds2tf/oddsk/oddstf の表}, before:{直前情報の表/気象/フラグ},
+oriten:{ts, labels:[一周/まわり足/直線], boats:{"1":[値,...]}}}
+スナップショットは全券種+直前情報+オリ展を保存する(締切前にしか取れないため)。
+オリ展の取得元は race.boatcast.jp のtxt(江戸川等は無し。その場合はoriten項目自体を付けない)。
+finalはデフォルト3連単のみ、--all-typesで全券種、--with-oritenでオリ展も保存できる。
 投票の自動化はしない。取得間隔はデフォルト0.5秒。
 """
 import argparse
@@ -24,7 +26,8 @@ import time
 
 import requests
 
-from odds3t import fetch_odds, fetch_page, parse_tables, fetch_beforeinfo, ODDS_PAGES
+from odds3t import (fetch_odds, fetch_page, parse_tables, fetch_beforeinfo,
+                   fetch_oriten, ODDS_PAGES)
 
 # 公式サイト(Akamai)は素のスクリプトUAを403で弾くため、collect.pyと同じブラウザUAを使う
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -57,7 +60,7 @@ def deadlines(jcd, hd, session):
     return times if len(times) == 12 and times == sorted(times) else []
 
 
-def record(hd, jcd, rno, odds, deadline=None, odds_all=None, before=None):
+def record(hd, jcd, rno, odds, deadline=None, odds_all=None, before=None, oriten=None):
     rec = {
         "ts": dt.datetime.now(JST).isoformat(timespec="seconds"),
         "hd": hd, "jcd": jcd, "rno": rno,
@@ -68,7 +71,23 @@ def record(hd, jcd, rno, odds, deadline=None, odds_all=None, before=None):
         rec["odds_all"] = odds_all  # 3連複/2連単・2連複/拡連複/単勝・複勝の表(生に近い形)
     if before:
         rec["before"] = before      # 直前情報(展示/スタート展示/気象/安定板等)
+    if oriten:
+        rec["oriten"] = oriten      # オリ展 {ts, labels, boats}
     return rec
+
+
+def oriten_record(jcd, rno, hd, session):
+    """オリ展を取得して取得時刻付きで返す。無い場・失敗時はNone(他項目は落とさない)。"""
+    try:
+        ori = fetch_oriten(jcd, rno, hd, session=session)
+    except Exception as e:
+        print(f"oriten fail {jcd} {rno}R {e}", file=sys.stderr)
+        return None
+    if not ori:
+        return None
+    ori = dict(ori)
+    ori["ts"] = dt.datetime.now(JST).isoformat(timespec="seconds")
+    return ori
 
 
 def fetch_all_types(jcd, rno, hd, session, interval):
@@ -116,11 +135,14 @@ def snapshot(window_min, out_dir, interval):
                 except Exception as e:
                     print(f"beforeinfo fail {jcd} {rno}R {e}", file=sys.stderr)
                     before = None
+                oriten = oriten_record(jcd, rno, hd, session)
                 append_jsonl(out_dir, hd,
                              record(hd, jcd, rno, odds, f"{h:02d}:{m:02d}",
-                                    odds_all=odds_all, before=before))
+                                    odds_all=odds_all, before=before,
+                                    oriten=oriten))
                 saved += 1
-                print(f"saved {jcd} {rno}R deadline {h:02d}:{m:02d} odds={len(odds)}")
+                print(f"saved {jcd} {rno}R deadline {h:02d}:{m:02d} odds={len(odds)} "
+                      f"oriten={len(oriten['boats']) if oriten else 0}")
             time.sleep(interval)
     print(f"snapshot done: {saved} races")
     return saved
@@ -140,7 +162,7 @@ def existing_keys(out_dir, hd):
     return keys
 
 
-def final(frm, to, out_dir, interval, venues=None, all_types=False):
+def final(frm, to, out_dir, interval, venues=None, all_types=False, with_oriten=False):
     session = requests.Session()
     d = dt.datetime.strptime(frm, "%Y%m%d").date()
     end = dt.datetime.strptime(to, "%Y%m%d").date()
@@ -166,8 +188,11 @@ def final(frm, to, out_dir, interval, venues=None, all_types=False):
                 if odds:
                     odds_all = (fetch_all_types(jcd, rno, hd, session, interval)
                                 if all_types else None)
+                    oriten = (oriten_record(jcd, rno, hd, session)
+                              if with_oriten else None)
                     append_jsonl(out_dir, hd,
-                                 record(hd, jcd, rno, odds, odds_all=odds_all))
+                                 record(hd, jcd, rno, odds, odds_all=odds_all,
+                                        oriten=oriten))
                     saved += 1
                 time.sleep(interval)
         print(f"{hd} venues={len(vs)} saved={saved} (already {len(done)})", flush=True)
@@ -188,6 +213,8 @@ def main():
     ap.add_argument("--interval", type=float, default=0.5)
     ap.add_argument("--all-types", action="store_true",
                     help="final時に3連単以外の全券種も保存する")
+    ap.add_argument("--with-oriten", action="store_true",
+                    help="final時にオリ展も保存する(スナップショットは常時保存)")
     ap.add_argument("--hd")
     ap.add_argument("--jcd")
     ap.add_argument("--rno", type=int)
@@ -197,7 +224,8 @@ def main():
     elif a.final:
         if not (a.frm and a.to):
             ap.error("--final には --from と --to が必要")
-        final(a.frm, a.to, a.out or "odds_final", a.interval, all_types=a.all_types)
+        final(a.frm, a.to, a.out or "odds_final", a.interval,
+              all_types=a.all_types, with_oriten=a.with_oriten)
     elif a.hd and a.jcd and a.rno:
         odds = fetch_odds(a.jcd, a.rno, a.hd)
         print(json.dumps(record(a.hd, a.jcd, a.rno, odds), ensure_ascii=False))

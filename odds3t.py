@@ -122,6 +122,53 @@ def fetch_page(page, jcd, rno, hd, session=None, timeout=15):
     return r.text
 
 
+ORITEN_URL = "https://race.boatcast.jp/txt/{jcd}/bc_oriten_{hd}_{jcd}_{rno:02d}.txt"
+
+
+def parse_oriten_text(text):
+    """オリ展txt -> {"labels": [...], "boats": {"1": [値,...], ...}}。
+    形式: 1行目 data= / 2行目 1<tab>項目数 / 3行目 項目名(タブ区切り) /
+    以降 艇番<tab>選手名<tab>値...。項目は場により2つ(一周/まわり足)か
+    3つ(一周/まわり足/直線)。江戸川などオリ展が無い場・未開催は空を返す。"""
+    lines = [ln for ln in str(text).splitlines() if ln.strip()]
+    if len(lines) < 4 or not lines[0].startswith("data="):
+        return {}
+    labels = [re.sub(r"[\s　]", "", x) for x in lines[2].split("\t") if x.strip()]
+    if not labels:
+        return {}
+    boats = {}
+    for ln in lines[3:]:
+        f = ln.split("\t")
+        if len(f) < 2 + len(labels) or not f[0].strip().isdigit():
+            continue
+        vals = []
+        for x in f[2:2 + len(labels)]:
+            try:
+                vals.append(float(x))
+            except ValueError:
+                vals.append(None)
+        boats[f[0].strip()] = vals
+    return {"labels": labels, "boats": boats} if boats else {}
+
+
+def fetch_oriten(jcd, rno, hd, session=None, timeout=15):
+    """オリ展(一周/まわり足/直線)を取得。無い場・未開催・失敗時は{}を返す
+    (呼び出し側で他項目を落とさないため、例外は投げない)。"""
+    url = ORITEN_URL.format(jcd=jcd, hd=hd, rno=int(rno))
+    get = (session or requests).get
+    try:
+        r = get(url, headers=UA, timeout=timeout)
+        if r.status_code != 200:
+            return {}
+        try:
+            text = r.content.decode("utf-8")
+        except UnicodeDecodeError:
+            text = r.content.decode("cp932", errors="replace")
+    except Exception:
+        return {}
+    return parse_oriten_text(text)
+
+
 def fetch_beforeinfo(jcd, rno, hd, session=None):
     """直前情報のアーカイブ用データ。展示/チルト/プロペラ/部品交換/体重の表、
     スタート展示(進入コース・ST)、水面気象、安定板等のフラグを含む。

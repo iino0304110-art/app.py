@@ -1,0 +1,36 @@
+name: stats-update
+# 公式Kファイルから選手×コース統計(stats.json)を週1回再生成してmainへ反映する。
+on:
+  schedule:
+    - cron: "0 18 * * 0"  # 月曜 03:00 JST
+  workflow_dispatch:
+concurrency: stats-update
+permissions:
+  contents: write
+jobs:
+  stats:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q requests lhafile
+      - uses: actions/cache@v4
+        with:
+          path: data/k_cache
+          key: k-cache-${{ github.run_id }}
+          restore-keys: |
+            k-cache-
+      - name: fetch and build stats
+        run: |
+          FROM=$(TZ=Asia/Tokyo date -d '400 days ago' +%Y%m%d)
+          TO=$(TZ=Asia/Tokyo date -d 'yesterday' +%Y%m%d)
+          python fetch_history.py --from "$FROM" --to "$TO" --events-out "" --interval 0.3 --workers 4
+      - name: commit stats.json
+        run: |
+          git config user.name "bot"
+          git config user.email "bot@example.com"
+          git add stats.json
+          git diff --cached --quiet || (git commit -m "stats update" && git pull --rebase && git push)

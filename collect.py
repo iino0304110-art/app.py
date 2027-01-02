@@ -78,8 +78,12 @@ def one_race(hd, jcd, rno):
             try:
                 bi = app.get_before(jcd, rno, hd)
                 tenji = [app.to_num(v) for v in bi["展示タイム"]]
+                tilt = [app.to_num(v) for v in bi["チルト"]]
+                propeller = [str(v) for v in bi["プロペラ"]]
+                parts = [str(v) for v in bi["部品交換"]]
             except Exception:
-                tenji = [None] * len(infos)
+                tenji = tilt = [None] * len(infos)
+                propeller = parts = [""] * len(infos)
             try:
                 ori = get_ori(jcd, rno, hd)
             except Exception:
@@ -92,6 +96,9 @@ def one_race(hd, jcd, rno):
                 boats.append(dict(hd=hd, jcd=jcd, rno=rno, waku=i + 1, toban=toban, name=name,
                                   cls=cls, win=wins[i], st=sts[i], o1=o[0], o2=o[1], o3=o[2],
                                   tenji=tenji[i] if i < len(tenji) else None,
+                                  tilt=tilt[i] if i < len(tilt) else None,
+                                  propeller=propeller[i] if i < len(propeller) else "",
+                                  parts=parts[i] if i < len(parts) else "",
                                   finish=order.get(i + 1), course=c, st_race=s))
             race = dict(hd=hd, jcd=jcd, rno=rno, tri=tri, pay=pay, kim=kim)
             return boats, race

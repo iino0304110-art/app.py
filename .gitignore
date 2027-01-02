@@ -1,0 +1,5 @@
+data/
+odds_snapshots/
+odds_final/
+__pycache__/
+*.pyc

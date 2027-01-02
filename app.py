@@ -3,12 +3,19 @@ from io import StringIO
 from concurrent.futures import ThreadPoolExecutor, wait
 import requests, pandas as pd
 from flask import Flask, request, abort
+try:
+    from odds3t import fetch_odds, ev_rows
+except Exception:  # odds3tが無い環境でもアプリ自体は動かす
+    fetch_odds = ev_rows = None
 
 app = Flask(__name__)
 POOL = ThreadPoolExecutor(max_workers=8)
 ACCESS_KEY = os.environ.get("ACCESS_KEY", "")
 JST = dt.timezone(dt.timedelta(hours=9))
-UA = {"User-Agent": "personal-use-script"}
+# 公式サイト(Akamai)は素のスクリプトUAを403で弾くことがあるためブラウザUAを使う
+UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+      "Accept-Language": "ja"}
 BASE = "https://www.boatrace.jp/owpc/pc/race"
 RACER = "https://www.boatrace.jp/owpc/pc/data/racersearch"
 DATA_URL = "https://raw.githubusercontent.com/iino0304110-art/app.py/data/{hd}.json"
@@ -193,39 +200,77 @@ def get_recent(toban):
     RECENT[toban] = (time.time(), res)
     return res
 
-STATS = {}
-CNT = ["n", "nige", "sasare", "makurare", "makurasashi_l", "nigashi", "sashi", "makuri", "makurasashi"]
+# 選手×進入コース統計 (fetch_history.py が公式Kファイルから生成する stats.json)
+COUNT_FIELDS = ["n", "w1", "w2", "w3", "nige", "sashi", "makuri", "makurasashi",
+                "nuki", "megumare", "lose_sashi", "lose_makuri",
+                "lose_makurasashi", "st_sum", "st_n"]
+PRIOR = 30.0  # 平滑化の疑似カウント(事前分布の強さ)
+STATS = {}          # toban -> {"name":..., "course": {course: {window: counts}}}
+COURSE_BASE = {}    # course -> counts (直近1年)
+VENUE_COURSE = {}   # jcd -> {course: counts}
+STATS_META = {}
 
-def load_events():
-    global STATS
-    if not os.path.exists("events.csv.gz"):
-        return
-    try:
-        ev = pd.read_csv("events.csv.gz", dtype={"toban": str, "finish": str, "jcd": str, "kim": str})
-        p, k, w = ev[KEY], ev["kim"], ev["finish"] == "01"
-        ev["n"] = 1
-        ev["nige"] = (p == 1) & w & (k == "逃げ")
-        ev["sasare"] = (p == 1) & ~w & (k == "差し")
-        ev["makurare"] = (p == 1) & ~w & (k == "まくり")
-        ev["makurasashi_l"] = (p == 1) & ~w & (k == "まくり差し")
-        ev["nigashi"] = (p > 1) & ~w & (k == "逃げ")
-        ev["sashi"] = (p > 1) & w & (k == "差し")
-        ev["makuri"] = (p > 1) & w & (k == "まくり")
-        ev["makurasashi"] = (p > 1) & w & (k == "まくり差し")
-        g = ev.groupby(["toban", KEY])[CNT].sum()
-        STATS = g.astype(int).to_dict("index")
-        del ev
-    except Exception as e:
-        print("events load failed", e)
+def load_stats():
+    global STATS, COURSE_BASE, VENUE_COURSE, STATS_META, COUNT_FIELDS
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "stats.json"), "stats.json"):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                d = json.load(fh)
+            STATS = d.get("players", {})
+            COURSE_BASE = d.get("course_base", {})
+            VENUE_COURSE = d.get("venue_course", {})
+            STATS_META = d.get("meta", {})
+            if STATS_META.get("count_fields"):
+                COUNT_FIELDS = STATS_META["count_fields"]
+            print("stats loaded", STATS_META.get("end"), len(STATS), "players")
+            return
+        except Exception as e:
+            print("stats load failed", e)
+    print("stats.json not found (決まり手/コース統計は空)")
 
-load_events()
+load_stats()
 
-def pc(c, n, hi=False):
-    if not n:
-        return "<td></td>"
-    st = "background:#fbefa0;font-weight:bold;" if hi else ""
-    return (f'<td style="text-align:center;{st}">{c / n * 100:.1f}%'
-            f'<br><span style="color:#888;font-size:11px">({c})</span></td>')
+def cnt_dict(counts):
+    return dict(zip(COUNT_FIELDS, counts)) if counts else None
+
+def base_counts(course, jcd=None):
+    """基準率の元カウント。場×コースがあればそれ、無ければ全体×コース。"""
+    if jcd and VENUE_COURSE.get(jcd, {}).get(str(course)):
+        return cnt_dict(VENUE_COURSE[jcd][str(course)])
+    return cnt_dict(COURSE_BASE.get(str(course)))
+
+def player_counts(toban, course, window="y1"):
+    p = STATS.get(toban or "", {})
+    return cnt_dict(p.get("course", {}).get(str(course), {}).get(window))
+
+def smooth_rate(count, n, base_rate, prior=PRIOR):
+    """Beta事前分布相当の平滑化。nが小さいほど基準率に寄る。"""
+    if base_rate is None:
+        return count / n if n else None
+    return (count + prior * base_rate) / (n + prior)
+
+def field_rate(counts, base, field):
+    """countsのfield率を、baseの同field率で平滑化して返す。counts無しは基準率。"""
+    if not base or not base.get("n"):
+        return counts[field] / counts["n"] if counts and counts.get("n") else None
+    br = base[field] / base["n"]
+    if not counts:
+        return br
+    return smooth_rate(counts[field], counts["n"], br)
+
+def avg_st(counts, base):
+    """平均ST。選手のst_nが少ない場合は基準(場×コース)に寄せる。"""
+    vals = []
+    if counts and counts.get("st_n"):
+        vals.append((counts["st_sum"], counts["st_n"]))
+    if base and base.get("st_n"):
+        vals.append((base["st_sum"] / base["st_n"] * PRIOR, PRIOR))
+    if not vals:
+        return None
+    return sum(v for v, _ in vals) / sum(n for _, n in vals)
 
 def waku_cell(waku):
     return (f'<td style="background:{WAKU_STYLE[waku]};text-align:center;'
@@ -255,38 +300,65 @@ def recent_html(infos):
         rows.append("<tr>" + "".join(tds) + "</tr>")
     return '<h4>直近10走(公式の過去3節成績から集計)</h4><table>' + "".join(rows) + "</table>"
 
-def kimarite_html(infos):
+def pc_rate(rate, count, n, hi=False):
+    if rate is None:
+        return "<td></td>"
+    st = "background:#fbefa0;font-weight:bold;" if hi else ""
+    sub = f"{count}/{n}" if n else "基準率"
+    return (f'<td style="text-align:center;{st}">{rate * 100:.1f}%'
+            f'<br><span style="color:#888;font-size:11px">({sub})</span></td>')
+
+def kimarite_html(infos, jcd=None):
+    """選手×想定コース(=枠番)の過去1年統計。率は場×コース基準率で平滑化。"""
     if not STATS:
         return ""
-    s1 = STATS.get((infos[0][0], 1))
-    out = ["<h4>1号艇の負け方</h4><table><tr><th>枠</th><th>レーサー</th><th>逃げ</th>"
-           "<th>差され</th><th>まくられ</th><th>まくられ差</th><th>走</th></tr>"]
-    t, name, cls = infos[0]
-    if s1 and s1["n"]:
-        n = s1["n"]
-        lose = (s1["sasare"] + s1["makurare"] + s1["makurasashi_l"]) / n
-        out.append("<tr>" + waku_cell(1) + name_cell(name, cls) + pc(s1["nige"], n)
-                   + pc(s1["sasare"], n, s1["sasare"] / n >= 0.15)
-                   + pc(s1["makurare"], n, s1["makurare"] / n >= 0.15)
-                   + pc(s1["makurasashi_l"], n, s1["makurasashi_l"] / n >= 0.15)
-                   + f'<td style="text-align:center">{n}<br><span style="font-size:11px">負け計{lose * 100:.0f}%</span></td></tr>')
-    else:
-        out.append("<tr>" + waku_cell(1) + name_cell(name, cls) + "<td></td>" * 5 + "</tr>")
-    out.append("</table><h4>2〜6号艇の勝ち方</h4><table><tr><th>枠</th><th>レーサー</th>"
-               "<th>逃し</th><th>差し</th><th>まくり</th><th>まくり差し</th><th>走</th></tr>")
+    meta = STATS_META.get("windows", {}).get("y1", {})
+    period = f'{meta.get("since", "")}〜{meta.get("until", "")}' if meta else "直近1年"
+    out = [f"<h4>コース別成績・決まり手(想定コース=枠番、{period}、平滑化済み)</h4>"]
+    # 1コース
+    out.append("<table><tr><th>枠</th><th>レーサー</th><th>走数</th><th>1着率</th>"
+               "<th>2連対率</th><th>平均ST</th><th>逃げ</th><th>差され</th>"
+               "<th>まくられ</th><th>まくり差され</th></tr>")
+    for i in (0,):
+        if i >= len(infos):
+            break
+        t, name, cls = infos[i]
+        c, base = player_counts(t, 1), base_counts(1, jcd)
+        n = c["n"] if c else 0
+        st = avg_st(c, base)
+        cells = [waku_cell(1), name_cell(name, cls),
+                 f'<td style="text-align:center">{n}</td>',
+                 pc_rate(field_rate(c, base, "w1"), c["w1"] if c else 0, n),
+                 pc_rate(smooth_rate((c["w1"] + c["w2"]) if c else 0, n,
+                                     (base["w1"] + base["w2"]) / base["n"] if base and base["n"] else None),
+                         (c["w1"] + c["w2"]) if c else 0, n),
+                 f'<td style="text-align:center">{"" if st is None else f"{st:.2f}"}</td>']
+        for f in ("nige", "lose_sashi", "lose_makuri", "lose_makurasashi"):
+            r = field_rate(c, base, f)
+            cells.append(pc_rate(r, c[f] if c else 0, n, r is not None and r >= 0.15))
+        out.append("<tr>" + "".join(cells) + "</tr>")
+    out.append("</table><table><tr><th>枠</th><th>レーサー</th><th>走数</th><th>1着率</th>"
+               "<th>2連対率</th><th>平均ST</th><th>差し</th><th>まくり</th><th>まくり差し</th></tr>")
     for i in range(1, len(infos)):
         t, name, cls = infos[i]
-        s = STATS.get((t, i + 1))
-        if s and s["n"]:
-            n = s["n"]
-            out.append("<tr>" + waku_cell(i + 1) + name_cell(name, cls) + pc(s["nigashi"], n)
-                       + pc(s["sashi"], n, s["sashi"] / n >= 0.15)
-                       + pc(s["makuri"], n, s["makuri"] / n >= 0.15)
-                       + pc(s["makurasashi"], n, s["makurasashi"] / n >= 0.15)
-                       + f'<td style="text-align:center">{n}</td></tr>')
-        else:
-            out.append("<tr>" + waku_cell(i + 1) + name_cell(name, cls) + "<td></td>" * 5 + "</tr>")
-    out.append("</table>")
+        course = i + 1
+        c, base = player_counts(t, course), base_counts(course, jcd)
+        n = c["n"] if c else 0
+        st = avg_st(c, base)
+        cells = [waku_cell(course), name_cell(name, cls),
+                 f'<td style="text-align:center">{n}</td>',
+                 pc_rate(field_rate(c, base, "w1"), c["w1"] if c else 0, n),
+                 pc_rate(smooth_rate((c["w1"] + c["w2"]) if c else 0, n,
+                                     (base["w1"] + base["w2"]) / base["n"] if base and base["n"] else None),
+                         (c["w1"] + c["w2"]) if c else 0, n),
+                 f'<td style="text-align:center">{"" if st is None else f"{st:.2f}"}</td>']
+        for f in ("sashi", "makuri", "makurasashi"):
+            r = field_rate(c, base, f)
+            cells.append(pc_rate(r, c[f] if c else 0, n, r is not None and r >= 0.15))
+        out.append("<tr>" + "".join(cells) + "</tr>")
+    out.append("</table><p style='font-size:11px;color:#666'>進入コース基準の集計を枠番に当てはめています。"
+               "前づけ等で実際の進入が変わると当てはまりません。率は走数が少ないほど場×コースの平均に寄せてあります"
+               "(括弧内は実績の回数/走数)。</p>")
     return "".join(out)
 
 PRED = {}
@@ -345,22 +417,36 @@ def norm(vals, high=True):
         return [0.5] * len(vals)
     return [0.5 if v is None else ((v - lo) / (hi - lo) if high else (hi - v) / (hi - lo)) for v in vals]
 
-def kim_parts(infos):
+def kim_parts(infos, jcd=None):
+    """平滑化済みコース統計から捲り/差し/1号艇の負けやすさスコアを作る。"""
     n = len(infos)
     atk, sas, vul = [0.5] * n, [0.5] * n, [0.5] * n
+    if not STATS:
+        return atk, sas, vul
     v1 = None
     for i, (t, _, _) in enumerate(infos):
-        s = STATS.get((t, i + 1)) if t else None
-        if not s or s["n"] < 5:
-            continue
-        N = s["n"]
+        course = i + 1
+        c, base = player_counts(t, course), base_counts(course, jcd)
         if i == 0:
-            sc = min(1.0, s["nige"] / N / 0.7)
-            atk[i] = sas[i] = sc
-            v1 = (s["sasare"] + s["makurare"] + s["makurasashi_l"]) / N
+            r = field_rate(c, base, "nige")
+            if r is not None:
+                atk[i] = sas[i] = min(1.0, r / 0.7)
+            lose = sum((c[f] if c else 0) for f in ("lose_sashi", "lose_makuri", "lose_makurasashi"))
+            base_lose = None
+            if base and base.get("n"):
+                base_lose = sum(base[f] for f in ("lose_sashi", "lose_makuri", "lose_makurasashi")) / base["n"]
+            v1 = smooth_rate(lose, c["n"] if c else 0, base_lose)
         else:
-            atk[i] = min(1.0, s["makuri"] / N / 0.2)
-            sas[i] = min(1.0, (s["sashi"] + s["makurasashi"]) / N / 0.25)
+            r = field_rate(c, base, "makuri")
+            if r is not None:
+                atk[i] = min(1.0, r / 0.2)
+            cnt = (c["sashi"] + c["makurasashi"]) if c else 0
+            br = None
+            if base and base.get("n"):
+                br = (base["sashi"] + base["makurasashi"]) / base["n"]
+            r2 = smooth_rate(cnt, c["n"] if c else 0, br)
+            if r2 is not None:
+                sas[i] = min(1.0, r2 / 0.25)
     if v1 is not None:
         V = min(1.0, v1 / 0.5)
         vul[0] = 1 - V
@@ -373,10 +459,10 @@ def kim_parts(infos):
                 vul[i] = V * 0.5 * max(atk[i], sas[i])
     return atk, sas, vul
 
-def make_index(infos, sum_d, wins, sts):
+def make_index(infos, sum_d, wins, sts, jcd=None):
     n = len(infos)
     sumn, winn, stn = norm(sum_d, True), norm(wins, True), norm(sts, False)
-    atk, sas, vul = kim_parts(infos)
+    atk, sas, vul = kim_parts(infos, jcd)
     idx, parts = [], []
     for i in range(n):
         p = {"sum": sumn[i], "atk": atk[i], "sas": sas[i], "vul": vul[i], "win": winn[i], "st": stn[i]}
@@ -395,9 +481,16 @@ def trifecta(idx, T=4.0, top=6):
         pr = p[a] * (p[b] / (1 - p[a])) * (p[c] / (1 - p[a] - p[b]))
         res.append((pr, (a + 1, b + 1, c + 1)))
     res.sort(reverse=True)
-    return p, res[:top]
+    return p, (res if top is None else res[:top])
 
-def index_html(infos, idx, parts):
+def chip_ev(combo, pr, odds):
+    if not odds or combo not in odds:
+        return ''
+    ev = pr * odds[combo]
+    return (f' <span style="font-size:11px;color:#666">オッズ{odds[combo]:.1f} '
+            f'EV{ev:.2f}</span>')
+
+def index_html(infos, idx, parts, odds=None):
     p, tops = trifecta(idx)
     st = rank_style([-x for x in idx])
     head = "".join(f"<th>{W_LABEL[k]}<br><span style='font-size:10px'>配点{W[k]}</span></th>" for k in W)
@@ -409,7 +502,8 @@ def index_html(infos, idx, parts):
                     + cells + f'<td style="text-align:center">{p[i] * 100:.0f}%</td></tr>')
     chips = "".join(
         f'<span style="display:inline-block;margin:3px;padding:6px 10px;background:#fff3cd;border-radius:8px;font-size:15px">'
-        f'<b>{a}-{b}-{c}</b> <span style="font-size:11px;color:#666">{pr * 100:.1f}%</span></span>'
+        f'<b>{a}-{b}-{c}</b> <span style="font-size:11px;color:#666">{pr * 100:.1f}%</span>'
+        f'{chip_ev((a, b, c), pr, odds)}</span>'
         for pr, (a, b, c) in tops)
     return ("<h4>指数(独自計算)</h4><div class='sc'><table>" + "".join(rows) + "</table></div>"
             "<h4>当たりそうな出目(3連単 上位6)</h4>" + chips +
@@ -452,7 +546,7 @@ def axis_bets(idx, cnts, clss, top=6):
     res.sort(reverse=True)
     return axis, res[:top]
 
-def axis_html(jcd, rno, hd, idx, cnts, clss):
+def axis_html(jcd, rno, hd, idx, cnts, clss, odds=None):
     axis, tops = axis_bets(idx, cnts, clss)
     if not tops:
         return "<h4>SUM軸の買い目</h4><p style='font-size:12px;color:#666'>SUMがプラスの艇が2艇以上ない(またはSUMが未取得)ため、出していません。</p>"
@@ -461,13 +555,76 @@ def axis_html(jcd, rno, hd, idx, cnts, clss):
     r = RESULT.get((hd, jcd, rno))
     if r:
         mark = ' <b style="color:#c00">的中★</b>' if r in PRED2[(hd, jcd, rno)] else ' <span style="color:#888">(はずれ)</span>'
+    probs = {combo: pr for pr, combo in trifecta(idx, top=None)[1]}
     chips = "".join(
         f'<span style="display:inline-block;margin:3px;padding:6px 10px;background:#dff5df;border-radius:8px;font-size:15px">'
-        f'<b>{a}-{b}-{c}</b></span>' for _, (a, b, c) in tops)
+        f'<b>{a}-{b}-{c}</b>{chip_ev((a, b, c), probs.get((a, b, c), 0), odds)}</span>'
+        for _, (a, b, c) in tops)
     ax = "・".join(str(i + 1) for i in axis)
     return (f"<h4>SUM軸の買い目{mark}</h4><p style='font-size:13px'>軸: <b>{ax}号艇</b>"
             "(SUM3項目のうち2つ以上がプラスの艇)</p>" + chips +
             "<p style='font-size:11px;color:#666'>軸の艇を2艇以上含む出目から、そのレースの1着目安の平均より高い艇と、級が高い艇を重めに見て、6点に絞っています。検証はまだしていません。</p>")
+
+ODDS_CACHE = {}
+
+def get_odds_cached(jcd, rno, hd):
+    """3連単オッズ {(a,b,c): odds}。失敗時は{}。当日60秒/過去日1時間キャッシュ。"""
+    if fetch_odds is None:
+        return {}
+    key = (hd, jcd, rno)
+    ttl = 60 if hd >= now().strftime("%Y%m%d") else 3600
+    hit = ODDS_CACHE.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    try:
+        odds = fetch_odds(jcd, rno, hd)
+    except Exception as e:
+        print("odds fetch failed", jcd, rno, hd, e)
+        odds = hit[1] if hit else {}
+    ODDS_CACHE[key] = (time.time(), odds)
+    return odds
+
+def ev_html(idx, odds, top=10):
+    """指数由来の全120通り確率 × オッズ = EV の上位表。"""
+    if not odds or ev_rows is None:
+        return ("<h4>期待値(EV)</h4><p style='font-size:12px;color:#666'>"
+                "オッズを取得できませんでした。</p>")
+    probs = {combo: pr for pr, combo in trifecta(idx, top=None)[1]}
+    rows = ev_rows(probs, odds)[:top]
+    if not rows:
+        return ""
+    trs = ["<tr><th>買い目</th><th>確率(指数由来)</th><th>オッズ</th><th>EV</th></tr>"]
+    for (a, b, c), pr, od, ev in rows:
+        st = "background:#ffe3a3;font-weight:bold" if ev >= 1.0 else ""
+        trs.append(f'<tr style="{st}"><td style="text-align:center"><b>{a}-{b}-{c}</b></td>'
+                   f'<td style="text-align:center">{pr * 100:.1f}%</td>'
+                   f'<td style="text-align:center">{od:.1f}</td>'
+                   f'<td style="text-align:center">{ev:.2f}</td></tr>')
+    return ("<h4>期待値(EV)上位</h4><table>" + "".join(trs) + "</table>"
+            "<p style='font-size:11px;color:#666'>EV=指数から作った確率×オッズ。"
+            "確率の較正・回収率の検証はまだしていないので、EV1.0超え=買い、ではありません。</p>")
+
+
+def sum_head_html(sum_d, combo):
+    """1号艇以外のSUM合計最高艇(=YukiのSUM買い方の頭候補)と差し傾向メモ。"""
+    cand = [(sum_d[i], i + 1) for i in range(1, len(sum_d)) if sum_d[i] is not None]
+    if not cand:
+        return ""
+    cand.sort(reverse=True)
+    best, boat = cand[0]
+    second = cand[1][0] if len(cand) > 1 else None
+    gap = f"、次点との差{best - second:+.2f}" if second is not None else ""
+    note = ""
+    # combo[2] は 直線+展示 のSUM。2号艇が全艇最良なら差し傾向メモ
+    if len(combo) > 2:
+        sums, avg = combo[2]
+        diffs = [(avg - sums[i], i + 1) for i in range(len(sums))
+                 if sums[i] is not None and avg is not None]
+        if diffs and max(diffs)[1] == 2:
+            note = " / 2号艇の直線+展示SUMが最良(差し傾向)"
+    return (f"<p style='font-size:13px'>SUM頭候補: <b>{boat}号艇</b>"
+            f"(1号艇以外でSUM合計最高 {best:+.2f}{gap}){note}</p>")
+
 
 def race_static(jcd, rno, hd):
     d = static_day(hd)
@@ -482,6 +639,7 @@ def race_body(jcd, rno, hd):
     fb = POOL.submit(get_before, jcd, rno, hd)
     fo = POOL.submit(get_oriten, jcd, rno, hd)
     fr = POOL.submit(get_result_html, jcd, rno, hd)
+    fod = POOL.submit(get_odds_cached, jcd, rno, hd)
     infos_all, wins_all, sts_all = race_static(jcd, rno, hd)
     try:
         bi = fb.result()
@@ -544,16 +702,21 @@ def race_body(jcd, rno, hd):
         sum_d.append(sum(ds) / len(ds) if ds else None)
     wins = [clean(x) for x in wins_all[:n]]
     sts = [clean(x) for x in sts_all[:n]]
-    idx, parts = make_index(infos, sum_d, wins, sts)
+    idx, parts = make_index(infos, sum_d, wins, sts, jcd)
     PRED[(hd, jcd, rno)] = [t for _, t in trifecta(idx)[1]]
     try:
         res_html = fr.result()
     except Exception:
         res_html = ""
-    return (res_html + index_html(infos, idx, parts)
-            + axis_html(jcd, rno, hd, idx, cnts_of(combo, n), [c for _, _, c in infos])
-            + "<h4>SUM・展示</h4>" + info_p + "<div class='sc'><table>" + "".join(rows) + "</table></div>"
-            + kimarite_html(infos) + recent_html(infos))
+    try:
+        odds = fod.result()
+    except Exception:
+        odds = {}
+    return (res_html + index_html(infos, idx, parts, odds)
+            + axis_html(jcd, rno, hd, idx, cnts_of(combo, n), [c for _, _, c in infos], odds)
+            + ev_html(idx, odds)
+            + "<h4>SUM・展示</h4>" + sum_head_html(sum_d, combo) + info_p + "<div class='sc'><table>" + "".join(rows) + "</table></div>"
+            + kimarite_html(infos, jcd) + recent_html(infos))
 
 CSS = """<style>
 body{font-family:sans-serif;margin:8px;font-size:14px}

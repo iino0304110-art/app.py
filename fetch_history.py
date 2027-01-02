@@ -202,8 +202,8 @@ B_URL = "https://www1.mbrace.or.jp/od2/B/{ym}/b{yymmdd}.lzh"
 RE_VENUE_B = re.compile(r"^(\d{2})BBGN")
 RE_ENTRY = re.compile(
     r"^([1-6])\s+(\d{4})(.+?)(\d{2})([^\d\s]{2})(\d{2})(A1|A2|B1|B2)\s+"
-    r"([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s+"
-    r"(\d+\.\d\d)\s*(\d+)\s+([\d.]+)\s*(.*)$")
+    r"(\d\.\d\d)\s*(\d{1,3}\.\d\d)\s*(\d\.\d\d)\s*(\d{1,3}\.\d\d)\s*"
+    r"(\d+)\s+(\d{1,3}\.\d\d)\s*(\d+)\s+(\d{1,3}\.\d\d)\s*(.*)$")
 
 
 def parse_b_text(text, hd):

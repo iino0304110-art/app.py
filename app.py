@@ -361,6 +361,102 @@ def kimarite_html(infos, jcd=None):
                "(括弧内は実績の回数/走数)。</p>")
     return "".join(out)
 
+# 攻め方データ (build_attack.py が公式Kファイルから生成する attack.json)
+# 選手×場×枠の決まり手内訳・前づけ傾向・平均進入コース・平均ST
+ATTACK = {}
+ATTACK_BASE = {}
+ATTACK_FIELDS = []
+ATTACK_META = {}
+
+def load_attack():
+    global ATTACK, ATTACK_BASE, ATTACK_FIELDS, ATTACK_META
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "attack.json"), "attack.json"):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                d = json.load(fh)
+            ATTACK = d.get("players", {})
+            ATTACK_BASE = d.get("venue_waku", {})
+            ATTACK_META = d.get("meta", {})
+            ATTACK_FIELDS = ATTACK_META.get("fields", [])
+            print("attack loaded", ATTACK_META.get("to"), len(ATTACK), "players")
+            return
+        except Exception as e:
+            print("attack load failed", e)
+    print("attack.json not found (攻め方は空)")
+
+load_attack()
+
+def attack_counts(toban, jcd, waku):
+    c = (ATTACK.get(toban or "", {}).get("venue", {}).get(jcd or "", {})
+         .get(str(waku)))
+    return dict(zip(ATTACK_FIELDS, c)) if c else None
+
+def attack_base(jcd, waku):
+    c = ATTACK_BASE.get(jcd or "", {}).get(str(waku))
+    return dict(zip(ATTACK_FIELDS, c)) if c else None
+
+def attack_html(infos, jcd=None):
+    """この場・この枠での攻め方。率は場×枠平均で平滑化、突出は強調。"""
+    if not ATTACK or not jcd:
+        return ""
+    period = f'{ATTACK_META.get("from", "")}〜{ATTACK_META.get("to", "")}'
+    out = [f"<h4>攻め方(この場・この枠、{period}、平滑化済み)</h4>"]
+    out.append("<div class='sc'><table><tr><th>枠</th><th>レーサー</th><th>走数</th>"
+               "<th>1着率</th><th>2連対率</th><th>逃げ</th><th>差し</th><th>まくり</th>"
+               "<th>まくり差し</th><th>抜き</th><th>前づけ率</th><th>平均進入</th>"
+               "<th>平均ST</th><th>特徴</th></tr>")
+    for i, (t, name, cls) in enumerate(infos):
+        waku = i + 1
+        c, base = attack_counts(t, jcd, waku), attack_base(jcd, waku)
+        n = c["n"] if c else 0
+        def rate(field):
+            return field_rate(c, base, field)
+        def standout(field, label):
+            # 実績率が場平均の1.8倍以上かつ走数15以上で特徴として挙げる
+            if not c or n < 15 or not base or not base.get("n"):
+                return None
+            br = base[field] / base["n"]
+            r = c[field] / n if n else 0
+            if br >= 0.02 and r >= br * 1.8 and c[field] >= 3:
+                return f"{label}{r * 100:.0f}%(場平均{br * 100:.0f}%)"
+            return None
+        feats = [x for x in (standout("makuri", "まくり"),
+                             standout("sashi", "差し"),
+                             standout("makurasashi", "まくり差し"),
+                             standout("nige", "逃げ"),
+                             standout("maezuke", "前づけ")) if x]
+        st = avg_st(c, base)
+        avg_course = None
+        if c and n:
+            avg_course = (c["course_sum"] + PRIOR * (base["course_sum"] / base["n"]
+                          if base and base.get("n") else waku)) / (n + PRIOR)
+        cells = [waku_cell(waku), name_cell(name, cls),
+                 f'<td style="text-align:center">{n}</td>',
+                 pc_rate(rate("w1"), c["w1"] if c else 0, n),
+                 pc_rate(smooth_rate((c["w1"] + c["w2"]) if c else 0, n,
+                                     (base["w1"] + base["w2"]) / base["n"]
+                                     if base and base.get("n") else None),
+                         (c["w1"] + c["w2"]) if c else 0, n)]
+        for f in ("nige", "sashi", "makuri", "makurasashi", "nuki", "maezuke"):
+            r = rate(f)
+            cells.append(pc_rate(r, c[f] if c else 0, n,
+                                 standout(f, f) is not None))
+        cells.append(f'<td style="text-align:center">'
+                     f'{"" if avg_course is None else f"{avg_course:.2f}"}</td>')
+        cells.append(f'<td style="text-align:center">'
+                     f'{"" if st is None else f"{st:.2f}"}</td>')
+        cells.append(f'<td style="font-size:11px">{" / ".join(feats)}</td>')
+        out.append("<tr>" + "".join(cells) + "</tr>")
+    out.append("</table></div><p style='font-size:11px;color:#666'>"
+               "枠基準の集計です(その枠からどう勝つか・前づけするか)。"
+               "率は走数が少ないほど場×枠の平均に寄せてあります(括弧内は実績回数/走数)。"
+               "特徴は実績率が場平均の1.8倍以上・走数15以上のものだけ挙げています。</p>")
+    return "".join(out)
+
+
 PRED = {}
 RESULT = {}
 
@@ -716,7 +812,8 @@ def race_body(jcd, rno, hd):
             + axis_html(jcd, rno, hd, idx, cnts_of(combo, n), [c for _, _, c in infos], odds)
             + ev_html(idx, odds)
             + "<h4>SUM・展示</h4>" + sum_head_html(sum_d, combo) + info_p + "<div class='sc'><table>" + "".join(rows) + "</table></div>"
-            + kimarite_html(infos, jcd) + recent_html(infos))
+            + kimarite_html(infos, jcd) + attack_html(infos, jcd)
+            + recent_html(infos))
 
 CSS = """<style>
 body{font-family:sans-serif;margin:8px;font-size:14px}

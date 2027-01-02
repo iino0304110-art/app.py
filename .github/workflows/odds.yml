@@ -1,0 +1,62 @@
+name: odds-snapshot
+# 3連単オッズのスナップショットを5分おきに odds-data ブランチへ保存する。
+# 手動実行では過去日の締切時オッズ一括取得(final)もできる。
+on:
+  schedule:
+    - cron: "*/5 23,0-12 * * *"  # JST 8:00〜21:55 相当
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "snapshot / final"
+        required: false
+        default: "snapshot"
+      from:
+        description: "final時の開始日 YYYYMMDD"
+        required: false
+      to:
+        description: "final時の終了日 YYYYMMDD"
+        required: false
+concurrency: odds-snapshot
+permissions:
+  contents: write
+jobs:
+  odds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q requests beautifulsoup4
+      - name: collect
+        env:
+          MODE: ${{ github.event.inputs.mode }}
+          FROM: ${{ github.event.inputs.from }}
+          TO: ${{ github.event.inputs.to }}
+        run: |
+          if [ "$MODE" = "final" ]; then
+            python collect_odds.py --final --from "$FROM" --to "$TO" --out /tmp/odds_out
+            echo "DEST=odds_final" >> "$GITHUB_ENV"
+          else
+            python collect_odds.py --snapshot --window 20 --out /tmp/odds_out
+            echo "DEST=odds_snapshots" >> "$GITHUB_ENV"
+          fi
+      - name: push to odds-data branch
+        run: |
+          ls /tmp/odds_out/*.jsonl > /dev/null 2>&1 || { echo "no odds saved"; exit 0; }
+          git config user.name "bot"
+          git config user.email "bot@example.com"
+          if git ls-remote --exit-code origin odds-data > /dev/null 2>&1; then
+            git fetch origin odds-data
+            git worktree add -B odds-data /tmp/odds-data origin/odds-data
+          else
+            git worktree add --orphan -b odds-data /tmp/odds-data
+          fi
+          mkdir -p "/tmp/odds-data/$DEST"
+          for f in /tmp/odds_out/*.jsonl; do
+            cat "$f" >> "/tmp/odds-data/$DEST/$(basename "$f")"
+          done
+          cd /tmp/odds-data
+          git add "$DEST"
+          git diff --cached --quiet || (git commit -m "odds $(TZ=Asia/Tokyo date +%Y%m%d-%H%M)" && git push origin odds-data)
